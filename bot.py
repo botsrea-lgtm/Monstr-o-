@@ -168,6 +168,25 @@ RECRUTAMENTO_STAFF_ROLE_IDS = [
 ]
 
 # ══════════════════════════════════════════════════════════════════
+#  💌  CORREIO ELEGANTE — opção do painel de Suporte que abre um TÓPICO privado
+# ══════════════════════════════════════════════════════════════════
+# • O ticket NÃO é um canal: é um tópico (thread privada) dentro do canal #correio-elegante,
+#   que o Monstrão cria sozinho na categoria abaixo (tópico não pode ficar direto na categoria).
+# • Só enxergam o tópico: quem abriu + quem tem o cargo CORREIO_CARGO_ID (+ quem assumir).
+# • Só quem abriu e quem tem o cargo fecham: basta escrever a frase CORREIO_FRASE_FECHAR
+#   e o tópico é apagado depois de CORREIO_FECHAR_APOS_SEG segundos.
+CORREIO_TIPO            = "correio_elegante"          # chave do tipo no select
+CORREIO_CATEGORIA_ID    = 1499002724442837052         # categoria onde nasce o canal-pai dos tópicos
+CORREIO_CARGO_ID        = 1579140720340508712         # cargo que vê / responde / fecha
+CORREIO_AVISO_CANAL_ID  = 1579551725583597688         # canal que recebe "alguém criou um tópico, quem responde?"
+CORREIO_CANAL_NOME      = "correio-elegante"
+CORREIO_EMOJI_ASSUMIR   = "✅"                         # quem clicar assume o tópico
+CORREIO_FRASE_FECHAR    = "estou fechando aqui ok"    # comparada sem acento/pontuação/maiúscula
+CORREIO_FECHAR_APOS_SEG = 300                         # 5 minutos
+CORREIO_SO_CARGO_ASSUME = True                        # True = só quem tem o cargo (ou admin) consegue assumir
+CORREIO_MARCAR_CARGO    = True                        # True = marca o cargo na mensagem de aviso
+
+# ══════════════════════════════════════════════════════════════════
 #  🎫  CENTRAIS DE TICKET — cada chave é um painel independente,
 #      com seu próprio canal, categoria e opções no select.
 # ══════════════════════════════════════════════════════════════════
@@ -189,6 +208,7 @@ TICKET_CENTRAIS = {
             "parceria":    ("🤝", "Parceria",    "Quer fechar uma parceria com a CSI"),
             "reclamacao":  ("⚠️", "Reclamação", "Denúncias e quebra de regras"),
             "seja_staff":  ("🧑‍💼", "Seja Staff", "Quer entrar pra equipe de staff da CSI"),
+            CORREIO_TIPO:  ("💌", "Correio Elegante", "Mande um correio elegante pra alguém da CSI"),
         },
     },
     "recrutamento": {
@@ -1281,6 +1301,8 @@ class LogCog(commands.Cog, name="MonstraoLogs"):
     async def on_message_delete(self, message: discord.Message):
         if message.author.bot or not message.guild:
             return
+        if eh_topico_correio(message.channel):   # correio elegante é privado: não vai pro log
+            return
         ch = self._log_chat_channel(message.guild)
         if not ch:
             return
@@ -1296,6 +1318,8 @@ class LogCog(commands.Cog, name="MonstraoLogs"):
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message):
         if before.author.bot or not before.guild or before.content == after.content:
+            return
+        if eh_topico_correio(before.channel):    # correio elegante é privado: não vai pro log
             return
         ch = self._log_chat_channel(before.guild)
         if not ch:
@@ -1661,6 +1685,8 @@ class DialogueCog(commands.Cog, name="MonstraoDialogo"):
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
         if message.author.bot or not message.guild:
+            return
+        if eh_topico_correio(message.channel):   # não responde dentro dos tópicos do correio
             return
         dados = self._dados(message.guild.id)
         if not dados:
@@ -2628,6 +2654,11 @@ class TicketSelect(discord.ui.Select):
             await interaction.response.send_message(embed=embed_erro("essa opção não existe mais nessa central!! tenta de novo!! 🤔"), ephemeral=True)
             return
         emoji, label, _desc = central["tipos"][tipo]
+
+        # 💌 Correio Elegante não vira canal: vira TÓPICO privado (ver abrir_correio_elegante)
+        if tipo == CORREIO_TIPO:
+            await abrir_correio_elegante(interaction, self.central_key, central, emoji, label)
+            return
 
         dados = _tickets_dados(guild.id)
 
@@ -3857,7 +3888,9 @@ async def monstrao_help(ctx: commands.Context):
         "`m!setlogtickets #canal` — canal que recebe o log detalhado de TODOS os tickets\n"
         "*(recrutamento manda a Ficha de Recrutamento automaticamente 10s depois de abrir, "
         "a opção Parceria manda a Ficha de Parceria, a opção Convidados manda a Ficha de Convidados, "
-        "e os cargos fixos configurados podem ver, ser marcados e reivindicar esses tickets)*"
+        "e os cargos fixos configurados podem ver, ser marcados e reivindicar esses tickets)*\n"
+        "💌 **Correio Elegante** (opção do painel de suporte) abre um **tópico privado** — só quem abriu e o cargo do "
+        "correio veem; quem clicar no ✅ no aviso assume; escrever `estou fechando aqui ok?` apaga o tópico em 5 min"
     ))
     embed.add_field(name="🆕 Tickets — Crie Suas Próprias Centrais!!", inline=False, value=(
         "`m!novacentral <chave> <Título> | <intro>` — cria uma central nova do zero\n"
@@ -4408,6 +4441,370 @@ class ArmadilhaCog(commands.Cog, name="MonstraoArmadilha"):
 
 
 # ══════════════════════════════════════════════════════════════════
+#  💌  CORREIO ELEGANTE — tópicos privados
+# ══════════════════════════════════════════════════════════════════
+
+_CORREIO_CANAL_LOCK = asyncio.Lock()   # evita criar 2 canais-pai se dois cliques chegarem juntos
+
+
+def _norm_texto(s: str) -> str:
+    """minúsculo, sem acento e sem pontuação — 'Estou fechando aqui, ok?' -> 'estou fechando aqui ok'"""
+    s = unicodedata.normalize("NFKD", (s or "").lower())
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = re.sub(r"[^a-z0-9 ]+", " ", s)
+    return " ".join(s.split())
+
+
+def eh_topico_correio(canal) -> bool:
+    """True se `canal` é um tópico de Correio Elegante controlado pelo Monstrão."""
+    if not isinstance(canal, discord.Thread) or not canal.guild:
+        return False
+    info = _tickets_dados(canal.guild.id).get(str(canal.id))
+    return bool(info and info.get("tipo") == CORREIO_TIPO)
+
+
+def _tem_cargo_correio(membro) -> bool:
+    return any(r.id == CORREIO_CARGO_ID for r in getattr(membro, "roles", []))
+
+
+async def _canal_ou_none(guild: discord.Guild, canal_id: int):
+    canal = guild.get_channel_or_thread(canal_id)
+    if canal:
+        return canal
+    try:
+        return await guild.fetch_channel(canal_id)
+    except Exception:
+        return None
+
+
+async def _achar_canal_correio(guild: discord.Guild):
+    """Canal-pai onde os tópicos nascem. Se não existir, cria na categoria do correio.
+    Todo mundo enxerga o canal, mas ninguém escreve nele nem cria tópico: os tópicos
+    são privados e só o Monstrão consegue abrir."""
+    async with _CORREIO_CANAL_LOCK:
+        cid = get_config(guild.id).get("correio_canal_id")
+        canal = guild.get_channel(cid) if cid else None
+        if isinstance(canal, discord.TextChannel):
+            return canal
+
+        categoria = await _canal_ou_none(guild, CORREIO_CATEGORIA_ID)
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(
+                view_channel=True, read_message_history=True,
+                send_messages=False, add_reactions=False,
+                create_public_threads=False, create_private_threads=False,
+                send_messages_in_threads=True,   # precisa ficar True: é o que deixa falar DENTRO do tópico
+            ),
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True,
+                create_private_threads=True, send_messages_in_threads=True,
+                manage_threads=True, embed_links=True, add_reactions=True,
+            ),
+        }
+        canal = await guild.create_text_channel(
+            CORREIO_CANAL_NOME,
+            category=categoria if isinstance(categoria, discord.CategoryChannel) else None,
+            overwrites=overwrites,
+            topic="💌 Correio Elegante da CSI — os tópicos daqui são privados.",
+            reason="Canal-pai dos tópicos do Correio Elegante",
+        )
+        set_config_value(guild.id, "correio_canal_id", canal.id)
+        return canal
+
+
+async def _adicionar_cargo_no_topico(topico: discord.Thread, cargo: discord.Role):
+    """Põe, em segundo plano, todo mundo que tem o cargo dentro do tópico privado."""
+    for m in list(cargo.members):
+        if m.bot:
+            continue
+        try:
+            await topico.add_user(m)
+        except discord.HTTPException:
+            pass
+        await asyncio.sleep(0.4)   # folga pro rate limit
+
+
+async def abrir_correio_elegante(interaction: discord.Interaction, central_key: str,
+                                 central: dict, emoji: str, label: str):
+    guild, member = interaction.guild, interaction.user
+    await interaction.response.defer(ephemeral=True)   # criar tópico + avisos pode passar de 3s
+
+    cargo = guild.get_role(CORREIO_CARGO_ID)
+    if not cargo:
+        await interaction.followup.send(embed=embed_erro("não achei o cargo do correio elegante!! avisa a staff!! 🤔"), ephemeral=True)
+        return
+
+    try:
+        canal_pai = await _achar_canal_correio(guild)
+    except discord.Forbidden:
+        await interaction.followup.send(embed=embed_erro("sem permissão pra criar o canal do correio!! 😢"), ephemeral=True)
+        return
+
+    nome = f"correio-{member.name}"[:100]
+    try:
+        try:
+            topico = await canal_pai.create_thread(
+                name=nome, type=discord.ChannelType.private_thread, invitable=False,
+                auto_archive_duration=10080, reason=f"Correio Elegante aberto por {member}",
+            )
+        except discord.Forbidden:
+            raise
+        except discord.HTTPException:   # servidor sem a duração de 7 dias liberada
+            topico = await canal_pai.create_thread(
+                name=nome, type=discord.ChannelType.private_thread, invitable=False,
+                auto_archive_duration=1440, reason=f"Correio Elegante aberto por {member}",
+            )
+    except discord.HTTPException:
+        await interaction.followup.send(embed=embed_erro("não consegui criar o tópico!! confere minhas permissões no canal do correio 😢"), ephemeral=True)
+        return
+
+    try:
+        await topico.add_user(member)
+    except discord.HTTPException:
+        pass
+
+    dados = _tickets_dados(guild.id)
+    dados[str(topico.id)] = {
+        "owner": member.id,
+        "tipo": CORREIO_TIPO,
+        "aberto": True,
+        "central": central_key,
+        "claimed_by": None,
+        "topico": True,
+        "aberto_em": datetime.now(timezone.utc).isoformat(),
+        "fechar_em": None,
+        "aviso_canal_id": None,
+        "aviso_msg_id": None,
+    }
+    _tickets_salvar(guild.id, dados)
+
+    # quem tem o cargo entra no tópico (em segundo plano, não segura o usuário)
+    asyncio.create_task(_adicionar_cargo_no_topico(topico, cargo))
+
+    # mensagem de abertura dentro do tópico (sem marcar o cargo)
+    try:
+        await topico.send(
+            content=member.mention,
+            embed=embed_info(
+                f"{emoji} {label}",
+                f"e aí, {member.mention}!! escreve aqui o seu correio elegante com calma que a equipe vai te responder!! 💚🦇\n\n"
+                f"🔒 só você e a equipe do correio veem esse tópico.\n"
+                f"🧹 quando terminar, escreve **estou fechando aqui ok?** e o tópico some em "
+                f"{CORREIO_FECHAR_APOS_SEG // 60} minutos."
+            ),
+            allowed_mentions=discord.AllowedMentions(users=True, roles=False),
+        )
+    except Exception:
+        pass
+
+    # 📣 aviso pra equipe: alguém criou um tópico, quem vai responder?
+    try:
+        aviso_canal = await _canal_ou_none(guild, CORREIO_AVISO_CANAL_ID)
+        if aviso_canal:
+            aviso = await aviso_canal.send(
+                content=cargo.mention if CORREIO_MARCAR_CARGO else None,
+                embed=embed_info(
+                    "💌 Novo Correio Elegante!!",
+                    f"{member.mention} criou um tópico: {topico.mention}\n\n"
+                    f"**quem vai responder?** clica no {CORREIO_EMOJI_ASSUMIR} aqui embaixo pra assumir!! 👹",
+                    COR_VERDE,
+                ),
+                allowed_mentions=discord.AllowedMentions(users=True, roles=True),
+            )
+            await aviso.add_reaction(CORREIO_EMOJI_ASSUMIR)
+            dados = _tickets_dados(guild.id)
+            if str(topico.id) in dados:
+                dados[str(topico.id)]["aviso_canal_id"] = aviso_canal.id
+                dados[str(topico.id)]["aviso_msg_id"] = aviso.id
+                _tickets_salvar(guild.id, dados)
+    except Exception as ex:
+        print(f"[correio] falha ao enviar aviso pra equipe: {ex!r}")
+
+    await interaction.followup.send(
+        embed=embed_ok("💌 Tópico Criado!!", f"seu correio elegante foi aberto em {topico.mention}!!"), ephemeral=True
+    )
+
+
+class CorreioCog(commands.Cog, name="MonstraoCorreio"):
+    """💌 Assumir (✅), fechar por frase e apagar tópicos do Correio Elegante."""
+
+    def __init__(self, bot: commands.Bot):
+        self.bot = bot
+        self._lock = asyncio.Lock()
+        self._fechar_pendentes.start()
+
+    def cog_unload(self):
+        self._fechar_pendentes.cancel()
+
+    # ───────────── assumir com o ✅ ─────────────
+
+    @commands.Cog.listener()
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
+        if payload.channel_id != CORREIO_AVISO_CANAL_ID or not payload.guild_id:
+            return
+        if payload.user_id == self.bot.user.id or str(payload.emoji) != CORREIO_EMOJI_ASSUMIR:
+            return
+        guild = self.bot.get_guild(payload.guild_id)
+        if not guild:
+            return
+        membro = payload.member or guild.get_member(payload.user_id)
+        if not membro or membro.bot:
+            return
+
+        async def _tirar_reacao():
+            try:
+                canal = await _canal_ou_none(guild, payload.channel_id)
+                await canal.get_partial_message(payload.message_id).remove_reaction(payload.emoji, membro)
+            except Exception:
+                pass
+
+        async with self._lock:
+            dados = _tickets_dados(guild.id)
+            topico_id = next((tid for tid, i in dados.items()
+                              if i.get("tipo") == CORREIO_TIPO and i.get("aviso_msg_id") == payload.message_id), None)
+            if not topico_id:
+                return
+            info = dados[topico_id]
+
+            pode = _tem_cargo_correio(membro) or membro.guild_permissions.administrator
+            if CORREIO_SO_CARGO_ASSUME and not pode:
+                await _tirar_reacao()
+                return
+            if not info.get("aberto") or info.get("claimed_by"):
+                await _tirar_reacao()    # já foi assumido por outra pessoa
+                return
+
+            info["claimed_by"] = membro.id
+            dados[topico_id] = info
+            _tickets_salvar(guild.id, dados)
+
+        # fora do lock: mexe no tópico e na mensagem de aviso
+        topico = await _canal_ou_none(guild, int(topico_id))
+        if isinstance(topico, discord.Thread):
+            try:
+                if topico.archived:
+                    await topico.edit(archived=False)
+                await topico.add_user(membro)
+                await topico.send(
+                    embed=embed_ok("🙋 Assumido!!", f"{membro.mention} vai responder esse correio a partir de agora!! 👹🔥"),
+                    allowed_mentions=discord.AllowedMentions(users=True, roles=False),
+                )
+            except Exception as ex:
+                print(f"[correio] falha ao colocar {membro} no tópico: {ex!r}")
+
+        try:
+            canal = await _canal_ou_none(guild, payload.channel_id)
+            msg = canal.get_partial_message(payload.message_id)
+            await msg.edit(
+                content=None,
+                embed=embed_info(
+                    "💌 Correio Elegante — Assumido!!",
+                    f"{topico.mention if topico else 'tópico'} agora é de {membro.mention}!! 🙋\n"
+                    f"*(só ele(a), quem criou e o cargo do correio veem o tópico)*",
+                    COR_OK,
+                ),
+            )
+            await msg.clear_reactions()
+        except Exception:
+            pass
+
+        try:
+            await log_ticket_evento(guild, embed_info(
+                "🙋 Correio Elegante Assumido",
+                f"{membro.mention} assumiu {topico.mention if topico else f'`{topico_id}`'} "
+                f"(dono: <@{info['owner']}>) — conteúdo da conversa não é registrado.",
+                COR_VERDE,
+            ))
+        except Exception:
+            pass
+
+    # ───────────── frase de fechar ─────────────
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        if message.author.bot or not message.guild or not isinstance(message.channel, discord.Thread):
+            return
+        if CORREIO_FRASE_FECHAR not in _norm_texto(message.content):
+            return
+
+        guild, topico, autor = message.guild, message.channel, message.author
+        async with self._lock:
+            dados = _tickets_dados(guild.id)
+            info = dados.get(str(topico.id))
+            if not info or info.get("tipo") != CORREIO_TIPO or not info.get("aberto"):
+                return
+            if not (autor.id == info["owner"] or _tem_cargo_correio(autor)):
+                return                      # só quem abriu e o cargo fecham
+            if info.get("fechar_em"):
+                return                      # já tem fechamento agendado
+            fechar_em = datetime.now(timezone.utc) + timedelta(seconds=CORREIO_FECHAR_APOS_SEG)
+            info["fechar_em"] = fechar_em.isoformat()
+            info["fechar_por"] = autor.id
+            dados[str(topico.id)] = info
+            _tickets_salvar(guild.id, dados)
+
+        try:
+            await topico.send(embed=embed_info(
+                "🧹 Fechando o Correio",
+                f"valeu, {autor.mention}!! esse tópico vai sumir <t:{int(fechar_em.timestamp())}:R> 👹💚"
+            ), allowed_mentions=discord.AllowedMentions(users=True, roles=False))
+        except Exception:
+            pass
+
+    # ───────────── apaga quando o prazo vence ─────────────
+
+    @tasks.loop(seconds=15)
+    async def _fechar_pendentes(self):
+        agora = datetime.now(timezone.utc)
+        for guild in self.bot.guilds:
+            for tid, info in list(_tickets_dados(guild.id).items()):
+                if info.get("tipo") != CORREIO_TIPO or not info.get("aberto") or not info.get("fechar_em"):
+                    continue
+                try:
+                    quando = datetime.fromisoformat(info["fechar_em"])
+                except ValueError:
+                    continue
+                if quando <= agora:
+                    await self._apagar_topico(guild, int(tid))
+
+    @_fechar_pendentes.before_loop
+    async def _antes_fechar(self):
+        await self.bot.wait_until_ready()
+
+    async def _apagar_topico(self, guild: discord.Guild, topico_id: int):
+        dados = _tickets_dados(guild.id)
+        info = dados.get(str(topico_id))
+        if not info or not info.get("aberto"):
+            return
+        info["aberto"] = False
+        info["fechado_por"] = info.get("fechar_por")
+        info["fechado_em"] = datetime.now(timezone.utc).isoformat()
+        dados[str(topico_id)] = info
+        _tickets_salvar(guild.id, dados)
+
+        # atualiza o aviso da equipe (se ainda existir)
+        if info.get("aviso_canal_id") and info.get("aviso_msg_id"):
+            try:
+                canal = await _canal_ou_none(guild, info["aviso_canal_id"])
+                await canal.get_partial_message(info["aviso_msg_id"]).edit(
+                    content=None,
+                    embed=embed_info("💌 Correio Elegante — Encerrado", f"o tópico de <@{info['owner']}> foi fechado e apagado 🧹", COR_ERRO),
+                )
+                await canal.get_partial_message(info["aviso_msg_id"]).clear_reactions()
+            except Exception:
+                pass
+
+        try:
+            topico = await _canal_ou_none(guild, topico_id)
+            if topico:
+                await topico.delete(reason="Correio Elegante fechado")
+        except discord.NotFound:
+            pass
+        except Exception as ex:
+            print(f"[correio] falha ao apagar tópico {topico_id}: {ex!r}")
+
+
+# ══════════════════════════════════════════════════════════════════
 #  🚀  INICIALIZAÇÃO
 # ══════════════════════════════════════════════════════════════════
 
@@ -4421,6 +4818,7 @@ async def _main():
         await bot.add_cog(DialogueCog(bot))
         await bot.add_cog(BirthdayCog(bot))
         await bot.add_cog(TicketCog(bot))
+        await bot.add_cog(CorreioCog(bot))
         await bot.add_cog(PrivadoCog(bot))
         await bot.add_cog(ListaCog(bot))
         await bot.add_cog(ModeracaoCog(bot))
