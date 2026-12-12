@@ -4849,9 +4849,8 @@ async def copiar_arquivo(message: discord.Message):
         _COPIANDO.discard(canal.id)
 
 
- ══════════════════════════════════════════════════════════════════
-#  🚀  INICIALIZAÇÃO
-# ══════════════════════════════════════════════════════════════════
+ 
+#  inicialização 
 
 async def _main():
     async with bot:
