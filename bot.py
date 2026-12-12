@@ -4805,6 +4805,51 @@ class CorreioCog(commands.Cog, name="MonstraoCorreio"):
 
 
 # ══════════════════════════════════════════════════════════════════
+#  🧠  "COPIE ESSE ÚLTIMO ARQUIVO" — encenação de 10 minutos
+# ══════════════════════════════════════════════════════════════════
+
+FRASE_COPIAR = "monstrao copie esse ultimo arquivo e implemente em seu codigo"
+
+# (minuto em que a mensagem é enviada, mensagem)
+ETAPAS_COPIAR = [
+    (2,  "🔍 Analisando.."),
+    (4,  "⚙️ Implementando..."),
+    (6,  "🧠 Compreendendo.."),
+    (10, "✅ Concluído!! tá tudo no meu cérebro de monstro, chefe!! 👹💚"),
+]
+
+_COPIANDO: set = set()   # canais onde a sequência já está rodando
+
+
+@bot.listen("on_message")
+async def copiar_arquivo(message: discord.Message):
+    # só o criador (CRIADOR_IDS) consegue ativar
+    if message.author.bot or message.author.id not in CRIADOR_IDS:
+        return
+    if FRASE_COPIAR not in _norm_texto(message.content):
+        return
+
+    canal = message.channel
+    if canal.id in _COPIANDO:
+        return
+    _COPIANDO.add(canal.id)
+
+    try:
+        await canal.send("afirmativo, chefe!! 🫡👹 o Monstrão já tá metendo a garra nisso!! 🔥")
+        # mostra "Monstrão está digitando..." durante os 10 minutos
+        async with canal.typing():
+            anterior = 0
+            for minuto, texto in ETAPAS_COPIAR:
+                await asyncio.sleep((minuto - anterior) * 60)
+                anterior = minuto
+                await canal.send(texto)
+    except discord.HTTPException as ex:
+        print(f"[copiar] falha na sequência: {ex!r}")
+    finally:
+        _COPIANDO.discard(canal.id)
+
+
+ ══════════════════════════════════════════════════════════════════
 #  🚀  INICIALIZAÇÃO
 # ══════════════════════════════════════════════════════════════════
 
