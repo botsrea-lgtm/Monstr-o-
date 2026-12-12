@@ -4813,6 +4813,7 @@ class CorreioCog(commands.Cog, name="MonstraoCorreio"):
 #      Monstrão em MODO DE ANÁLISE pra ela, por 10 minutos (mesmo timer do castigo)
 #    • durante o modo de análise ele faz VÁRIOS TIPOS de interação a cada mensagem
 #      (reações, "analisando..." que vira resultado, mini-relatório, comentários)
+#    • falar "pare" no canal encerra o modo de análise de quem falou
 #    • quando os 10 minutos acabam o bot NÃO avisa nada (igual ao castigo);
 #      a próxima mensagem da pessoa abre um novo modo de análise
 #    • frase mágica (em qualquer canal):
@@ -4829,6 +4830,7 @@ ANALISE_CHANCE_RESPOSTA = 0.6    # chance de responder com texto (reação é se
 ANALISE_DELAY_PONTE_SEG = 2      # pausa entre o código da ponte e o "concluído."
 
 FRASE_PONTE = "monstrao conecte sua ponte de logica aqui ok"
+FRASES_PARAR = {"pare", "monstrao pare"}   # encerra o modo de análise da pessoa
 
 _ANALISE_REACOES = ["🔍", "👀", "🧠", "📡", "🧬", "⚙️"]
 _ANALISE_ETAPAS = ["lendo", "decodificando", "cruzando dados", "calculando padrões"]
@@ -4944,6 +4946,20 @@ class AnaliseCog(commands.Cog, name="MonstraoAnalise"):
         chave = (message.guild.id, message.author.id)
         agora = datetime.now(timezone.utc)
         fim = self._sessoes.get(chave)
+
+        # "pare": encerra o modo de análise dessa pessoa na hora
+        if _normalizar_frase(message.content) in FRASES_PARAR:
+            ativa = bool(fim and agora < fim)
+            self._sessoes.pop(chave, None)
+            try:
+                await message.reply(
+                    "✋👹 ok, parei de analisar!!" if ativa
+                    else "não tô analisando nada agora não, guerreiro(a)!! 😅",
+                    mention_author=False,
+                )
+            except discord.HTTPException:
+                pass
+            return
 
         # sessão expirada: limpa em silêncio (o bot não avisa)
         if fim and agora >= fim:
