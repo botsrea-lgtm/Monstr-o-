@@ -4867,7 +4867,7 @@ async def _main():
         await bot.add_cog(ListaCog(bot))
         await bot.add_cog(ModeracaoCog(bot))
         await bot.add_cog(ArmadilhaCog(bot))
-
+        await bot.load_extension("sedutores")
 
         # Registra as views persistentes (sobrevivem a restarts)
         bot.add_view(VMPainelView(bot.cogs["MonstraoVoiceMaster"]))
