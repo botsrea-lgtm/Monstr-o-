@@ -14,12 +14,17 @@ Módulos:
   • Diálogo      — Monstrão aprende a conversar com a galera
   • Armadilha    — Canal-isca que castiga contas hackeadas/spammers
   • Config       — Comandos pra configurar os canais/categorias do bot
+  • Sedutores    — Fotos estilo Instagram e vencedor da semana (by Shin)
 
 Prefixo de comando: m!  (ou M!)
 """
 
 import discord
+from discord import app_commands
 from discord.ext import commands, tasks
+import aiohttp
+import sqlite3
+import time
 import asyncio
 import os
 import re
@@ -38,6 +43,11 @@ load_dotenv()
 # ══════════════════════════════════════════════════════════════════
 
 TOKEN = os.getenv("MONSTRAO_TOKEN") or os.getenv("TOKEN")
+
+# 📸 Sedutores - by Shin
+CANAL_ID          = 1581205083910045807   # canal dos posts
+CANAL_STAFF_ID    = 1573875187689193634   # canal que recebe as denúncias
+CARGO_VENCEDOR_ID = 1581206505783300126   # cargo "Sedutor da Semana"
 
 PREFIXOS = ["m!", "M!"]
 
@@ -4994,6 +5004,788 @@ class AnaliseCog(commands.Cog, name="MonstraoAnalise"):
 
 
 # ══════════════════════════════════════════════════════════════════
+#  📸  SEDUTORES - by Shin — fotos estilo Instagram + vencedor da semana
+# ══════════════════════════════════════════════════════════════════
+#  • Foto no CANAL_ID vira um card (Descrição / Instagram / Enviar / Cancelar).
+#  • Post com Curtir, Comentar, Compartilhar, Opções e link do Instagram.
+#  • Domingo 18h (Brasília): premia o mais curtido e apaga os posts.
+#    O canal fica pausado até segunda 10h.
+#  • /addemoji (só administradores) troca os emojis dos botões.
+#
+#  Permissões do bot: Ver Canal, Enviar Mensagens, Inserir Links, Anexar Arquivos,
+#  Ler Histórico, Gerenciar Mensagens e Gerenciar Cargos (o cargo do bot precisa
+#  ficar ACIMA do cargo de vencedor).
+
+SED_DB_FILE = os.path.join(DATA_DIR, "sedutores.db")
+SED_CARD_EXPIRA_SEG = 600          # 10 minutos
+SED_EXTENSOES = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+SED_COR = 0xE1306C                 # rosa Instagram
+SED_EMOJIS_PADRAO = {
+    "curtir": "❤️",
+    "comentar": "💬",
+    "compartilhar": "📤",
+    "opcoes": "⚙️",
+    "instagram": "📸",
+}
+_SED_IG_RESERVADOS = {"p", "reel", "reels", "stories", "explore", "tv"}
+
+
+class SedutoresDB:
+    """Acesso ao SQLite do módulo (fica no DATA_DIR, sobrevive a restarts)."""
+
+    def __init__(self, caminho: str):
+        self.con = sqlite3.connect(caminho)
+        self.con.row_factory = sqlite3.Row
+        antigo = "msg" in [c[1] for c in self.con.execute("PRAGMA table_info(posts)")]
+        if antigo:   # banco da versão anterior do Sedutores
+            self.con.executescript(
+                "ALTER TABLE posts RENAME TO posts_antigo; ALTER TABLE likes RENAME TO likes_antigo;")
+        self.con.executescript("""
+            CREATE TABLE IF NOT EXISTS posts (
+                msg_id     INTEGER PRIMARY KEY,
+                autor_id   INTEGER NOT NULL,
+                autor_nome TEXT NOT NULL,
+                avatar_url TEXT NOT NULL,
+                arquivo    TEXT NOT NULL,
+                descricao  TEXT NOT NULL DEFAULT '',
+                instagram  TEXT NOT NULL DEFAULT '',
+                status     TEXT NOT NULL,          -- 'card' ou 'post'
+                criado     REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS curtidas (
+                msg_id  INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                PRIMARY KEY (msg_id, user_id)
+            );
+            CREATE TABLE IF NOT EXISTS comentarios (
+                id      INTEGER PRIMARY KEY AUTOINCREMENT,
+                msg_id  INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                texto   TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS denuncias (
+                msg_id  INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                PRIMARY KEY (msg_id, user_id)
+            );
+            CREATE TABLE IF NOT EXISTS emojis (tipo TEXT PRIMARY KEY, valor TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS estado (chave TEXT PRIMARY KEY, valor TEXT NOT NULL);
+        """)
+        self.con.commit()
+        if self.um("SELECT 1 FROM sqlite_master WHERE name='posts_antigo'"):
+            self._migrar()
+
+    def _migrar(self) -> None:
+        """Traz posts, curtidas e o ciclo da versão anterior. Nome, foto e descrição
+        são lidos das próprias mensagens depois (arquivo='' marca os pendentes)."""
+        with self.con:
+            self.con.execute(
+                "INSERT OR IGNORE INTO posts (msg_id, autor_id, autor_nome, avatar_url, arquivo, instagram, "
+                "status, criado) SELECT msg, autor, '', '', '', COALESCE(insta, ''), 'post', criado "
+                "FROM posts_antigo")
+            self.con.execute("INSERT OR IGNORE INTO curtidas SELECT msg, user FROM likes_antigo")
+            domingo = self.estado("data")
+            if domingo:
+                reabriu = self.estado("reabriu")   # segunda-feira da última reabertura
+                liberado = ""
+                if reabriu:
+                    liberado = (datetime.fromisoformat(reabriu) - timedelta(days=1)).date().isoformat()
+                for chave, valor in (("fechamento", domingo), ("liberado", liberado)):
+                    self.con.execute("INSERT OR REPLACE INTO estado VALUES (?, ?)", (chave, valor))
+            self.con.execute("DROP TABLE posts_antigo")
+            self.con.execute("DROP TABLE likes_antigo")
+
+    def run(self, sql: str, *args) -> int:
+        cur = self.con.execute(sql, args)
+        self.con.commit()
+        return cur.rowcount
+
+    def um(self, sql: str, *args):
+        return self.con.execute(sql, args).fetchone()
+
+    def todos(self, sql: str, *args) -> list:
+        return self.con.execute(sql, args).fetchall()
+
+    def post(self, msg_id: int):
+        return self.um("SELECT * FROM posts WHERE msg_id=?", msg_id)
+
+    def apagar_post(self, msg_id: int) -> None:
+        for tabela in ("posts", "curtidas", "comentarios", "denuncias"):
+            self.run(f"DELETE FROM {tabela} WHERE msg_id=?", msg_id)
+
+    def curtidas(self, msg_id: int) -> int:
+        return self.um("SELECT COUNT(*) FROM curtidas WHERE msg_id=?", msg_id)[0]
+
+    def estado(self, chave: str):
+        linha = self.um("SELECT valor FROM estado WHERE chave=?", chave)
+        return linha[0] if linha else None
+
+    def set_estado(self, chave: str, valor) -> None:
+        self.run("INSERT OR REPLACE INTO estado VALUES (?, ?)", chave, str(valor))
+
+    def emoji(self, tipo: str) -> str:
+        linha = self.um("SELECT valor FROM emojis WHERE tipo=?", tipo)
+        return linha[0] if linha else SED_EMOJIS_PADRAO[tipo]
+
+
+# ── Funções de apoio ──────────────────────────────
+
+def _sed_agora() -> datetime:
+    return datetime.now(FUSO_BR)
+
+
+def _sed_ultimo_fechamento(agora: datetime) -> datetime:
+    """O domingo às 18h mais recente (horário de Brasília)."""
+    dias = (agora.weekday() - 6) % 7          # domingo = 6
+    corte = (agora - timedelta(days=dias)).replace(hour=18, minute=0, second=0, microsecond=0)
+    if corte > agora:
+        corte -= timedelta(days=7)
+    return corte
+
+
+def _sed_pausado(agora: datetime) -> bool:
+    return agora < _sed_ultimo_fechamento(agora) + timedelta(hours=16)   # até segunda 10h
+
+
+def _sed_instagram(texto: str):
+    """Aceita link do perfil ou @usuario. Retorna o usuário, '' se vazio ou None se inválido."""
+    texto = (texto or "").strip()
+    if not texto:
+        return ""
+    m = re.fullmatch(r"(?:https?://)?(?:www\.)?instagram\.com/([A-Za-z0-9._]{1,30})/?(?:\?\S*)?", texto, re.I)
+    if not m:
+        m = re.fullmatch(r"@?([A-Za-z0-9._]{1,30})", texto)
+    if not m or m.group(1).lower() in _SED_IG_RESERVADOS:
+        return None
+    return m.group(1)
+
+
+def _sed_limpo(texto: str) -> str:
+    return discord.utils.escape_mentions(discord.utils.escape_markdown(" ".join(texto.split())))
+
+
+async def _sed_aviso(interaction: discord.Interaction, texto: str, **kwargs) -> None:
+    """Resposta que só quem clicou enxerga."""
+    if interaction.response.is_done():
+        await interaction.followup.send(texto, ephemeral=True, **kwargs)
+    else:
+        await interaction.response.send_message(texto, ephemeral=True, **kwargs)
+
+
+# ── Formulários ───────────────────────────────────
+
+class SedCampoModal(discord.ui.Modal):
+    """Formulário de um campo só; chama `ao_enviar(interaction, valor)`."""
+
+    def __init__(self, titulo: str, rotulo: str, ao_enviar, *, atual: str = "", limite: int = 200,
+                 obrigatorio: bool = False, paragrafo: bool = False, dica: str = None):
+        super().__init__(title=titulo)
+        self.ao_enviar = ao_enviar
+        self.campo = discord.ui.TextInput(
+            label=rotulo, default=atual or None, max_length=limite, required=obrigatorio,
+            placeholder=dica,
+            style=discord.TextStyle.paragraph if paragrafo else discord.TextStyle.short,
+        )
+        self.add_item(self.campo)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await self.ao_enviar(interaction, self.campo.value.strip())
+
+
+# ── Card (antes de publicar) ──────────────────────
+
+class SedCardView(discord.ui.View):
+    def __init__(self, cog, autor_id: int):
+        super().__init__(timeout=None)   # a expiração de 10 min é controlada pelo loop do cog
+        self.cog = cog
+        self.autor_id = autor_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.autor_id:
+            await _sed_aviso(interaction, "esse card não é seu!! manda a sua foto no canal 📸")
+            return False
+        post = self.cog.db.post(interaction.message.id)
+        if not post or post["status"] != "card" or time.time() - post["criado"] >= SED_CARD_EXPIRA_SEG:
+            await _sed_aviso(interaction, "esse card expirou!! manda a foto de novo 📸")
+            return False
+        return True
+
+    async def _atualizar(self, interaction: discord.Interaction, coluna: str, valor: str):
+        msg_id = interaction.message.id
+        if not self.cog.db.run(f"UPDATE posts SET {coluna}=? WHERE msg_id=? AND status='card'", valor, msg_id):
+            await _sed_aviso(interaction, "esse card expirou!! manda a foto de novo 📸")
+            return
+        await interaction.response.edit_message(embed=self.cog.embed_card(self.cog.db.post(msg_id)))
+
+    @discord.ui.button(label="Descrição", emoji="📝", style=discord.ButtonStyle.secondary)
+    async def descricao(self, interaction: discord.Interaction, button: discord.ui.Button):
+        post = self.cog.db.post(interaction.message.id)
+
+        async def salvar(i, valor):
+            await self._atualizar(i, "descricao", valor)
+
+        await interaction.response.send_modal(SedCampoModal(
+            "Descrição", "Descrição (opcional)", salvar,
+            atual=post["descricao"], limite=1000, paragrafo=True))
+
+    @discord.ui.button(label="Instagram", emoji="📸", style=discord.ButtonStyle.secondary)
+    async def instagram(self, interaction: discord.Interaction, button: discord.ui.Button):
+        post = self.cog.db.post(interaction.message.id)
+
+        async def salvar(i, valor):
+            usuario = _sed_instagram(valor)
+            if usuario is None:
+                await _sed_aviso(i, "Instagram inválido!! manda o **@usuario** ou o link do perfil.")
+                return
+            await self._atualizar(i, "instagram", usuario)
+
+        await interaction.response.send_modal(SedCampoModal(
+            "Instagram", "Link ou @ (opcional)", salvar,
+            atual=post["instagram"], limite=100, dica="@seuperfil"))
+
+    @discord.ui.button(label="Enviar", emoji="✅", style=discord.ButtonStyle.success)
+    async def enviar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if _sed_pausado(_sed_agora()):
+            await _sed_aviso(interaction, "as postagens estão pausadas até segunda às 10h ⏸️")
+            return
+        msg_id = interaction.message.id
+        if not self.cog.db.run("UPDATE posts SET status='post', criado=? WHERE msg_id=? AND status='card'",
+                               time.time(), msg_id):
+            await _sed_aviso(interaction, "esse card não está mais disponível.")
+            return
+        post = self.cog.db.post(msg_id)
+        self.stop()
+        await interaction.response.edit_message(
+            content=None, embed=self.cog.embed_post(post), view=SedPostView(self.cog, post))
+
+    @discord.ui.button(label="Cancelar", emoji="✖️", style=discord.ButtonStyle.danger)
+    async def cancelar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.cog.db.apagar_post(interaction.message.id)
+        self.stop()
+        await interaction.response.defer()
+        await interaction.message.delete()
+
+
+# ── Post publicado (persistente) ──────────────────
+
+class SedPostView(discord.ui.View):
+    """Botões com custom_id fixo: o post é identificado pelo ID da mensagem."""
+
+    def __init__(self, cog, post=None):
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.curtir.emoji = cog.db.emoji("curtir")
+        self.curtir.label = str(cog.db.curtidas(post["msg_id"]) if post else 0)
+        self.comentar.emoji = cog.db.emoji("comentar")
+        self.compartilhar.emoji = cog.db.emoji("compartilhar")
+        self.opcoes.emoji = cog.db.emoji("opcoes")
+        if post and post["instagram"]:
+            self.add_item(discord.ui.Button(
+                label="Instagram", emoji=cog.db.emoji("instagram"),
+                url=f"https://www.instagram.com/{post['instagram']}/"))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        post = self.cog.db.post(interaction.message.id)
+        if not post or post["status"] != "post":
+            await _sed_aviso(interaction, "esse post não existe mais 🥲")
+            return False
+        return True
+
+    @discord.ui.button(style=discord.ButtonStyle.secondary, custom_id="sedutores:curtir")
+    async def curtir(self, interaction: discord.Interaction, button: discord.ui.Button):
+        msg_id, uid = interaction.message.id, interaction.user.id
+        # um like por pessoa; clicar de novo descurte
+        if not self.cog.db.run("DELETE FROM curtidas WHERE msg_id=? AND user_id=?", msg_id, uid):
+            self.cog.db.run("INSERT OR IGNORE INTO curtidas VALUES (?, ?)", msg_id, uid)
+        post = self.cog.db.post(msg_id)
+        await interaction.response.edit_message(
+            embed=self.cog.embed_post(post), view=SedPostView(self.cog, post))
+
+    @discord.ui.button(label="Comentar", style=discord.ButtonStyle.secondary, custom_id="sedutores:comentar")
+    async def comentar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        msg_id = interaction.message.id
+
+        async def salvar(i, texto):
+            post = self.cog.db.post(msg_id)
+            if not post or not texto:
+                await _sed_aviso(i, "não deu pra comentar (post apagado ou texto vazio).")
+                return
+            self.cog.db.run("INSERT INTO comentarios (msg_id, user_id, texto) VALUES (?, ?, ?)",
+                            msg_id, i.user.id, texto)
+            await i.response.edit_message(embed=self.cog.embed_post(post), view=SedPostView(self.cog, post))
+
+        await interaction.response.send_modal(SedCampoModal(
+            "Comentar", "Seu comentário", salvar, limite=200, obrigatorio=True, paragrafo=True))
+
+    @discord.ui.button(label="Compartilhar", style=discord.ButtonStyle.secondary,
+                       custom_id="sedutores:compartilhar")
+    async def compartilhar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await _sed_aviso(interaction, f"🔗 link do post:\n{interaction.message.jump_url}")
+
+    @discord.ui.button(label="Opções", style=discord.ButtonStyle.secondary, custom_id="sedutores:opcoes")
+    async def opcoes(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await _sed_aviso(interaction, "o que você quer fazer?",
+                         view=SedOpcoesView(self.cog, interaction.message))
+
+
+# ── Menu de opções (só quem clicou vê) ────────────
+
+class SedOpcoesView(discord.ui.View):
+    def __init__(self, cog, mensagem: discord.Message):
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.mensagem = mensagem
+
+    async def _post(self, interaction: discord.Interaction):
+        post = self.cog.db.post(self.mensagem.id)
+        if not post:
+            await _sed_aviso(interaction, "esse post não existe mais 🥲")
+        return post
+
+    def _eh_staff(self, interaction: discord.Interaction) -> bool:
+        return self.mensagem.channel.permissions_for(interaction.user).manage_messages
+
+    @discord.ui.button(label="Editar Instagram", emoji="✏️", style=discord.ButtonStyle.secondary)
+    async def editar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        post = await self._post(interaction)
+        if not post:
+            return
+        if interaction.user.id != post["autor_id"]:
+            await _sed_aviso(interaction, "só o dono do post pode editar o Instagram.")
+            return
+
+        async def salvar(i, valor):
+            usuario = _sed_instagram(valor)
+            if usuario is None:
+                await _sed_aviso(i, "Instagram inválido!! manda o **@usuario** ou o link do perfil.")
+                return
+            if not await self._post(i):
+                return
+            self.cog.db.run("UPDATE posts SET instagram=? WHERE msg_id=?", usuario, self.mensagem.id)
+            await i.response.defer(ephemeral=True)
+            await self.cog.atualizar_post(self.mensagem.id)
+            await _sed_aviso(i, "Instagram atualizado ✅")
+
+        await interaction.response.send_modal(SedCampoModal(
+            "Editar Instagram", "Link ou @ (vazio remove)", salvar,
+            atual=post["instagram"], limite=100, dica="@seuperfil"))
+
+    @discord.ui.button(label="Apagar", emoji="🗑️", style=discord.ButtonStyle.danger)
+    async def apagar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        post = await self._post(interaction)
+        if not post:
+            return
+        if interaction.user.id != post["autor_id"] and not self._eh_staff(interaction):
+            await _sed_aviso(interaction, "só o dono do post ou a staff pode apagar.")
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await self.mensagem.delete()
+        except discord.NotFound:
+            pass
+        except discord.HTTPException:
+            await _sed_aviso(interaction, "não consegui apagar, confere minhas permissões.")
+            return
+        self.cog.db.apagar_post(self.mensagem.id)
+        await _sed_aviso(interaction, "post apagado 🗑️")
+
+    @discord.ui.button(label="Ver comentários", emoji="💬", style=discord.ButtonStyle.secondary)
+    async def ver(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._post(interaction):
+            return
+        linhas = self.cog.db.todos(
+            "SELECT user_id, texto FROM comentarios WHERE msg_id=? ORDER BY id DESC LIMIT 15",
+            self.mensagem.id)
+        if not linhas:
+            await _sed_aviso(interaction, "ainda não tem comentários.")
+            return
+        blocos = [""]
+        for c in reversed(linhas):
+            linha = f"<@{c['user_id']}>: {_sed_limpo(c['texto'])}\n"
+            if len(blocos[-1]) + len(linha) > 4000:
+                blocos.append("")
+            blocos[-1] += linha
+        for bloco in blocos:
+            e = discord.Embed(title="💬 Últimos comentários", description=bloco, color=SED_COR)
+            await _sed_aviso(interaction, "", embed=e)
+
+    @discord.ui.button(label="Denunciar", emoji="🚨", style=discord.ButtonStyle.danger)
+    async def denunciar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        post = await self._post(interaction)
+        if not post:
+            return
+        await interaction.response.defer(ephemeral=True)
+        canal = await _canal_ou_none(interaction.guild, CANAL_STAFF_ID) if CANAL_STAFF_ID else None
+        if canal is None:
+            await _sed_aviso(interaction, "o canal da staff não está configurado.")
+            return
+        if not self.cog.db.run("INSERT OR IGNORE INTO denuncias VALUES (?, ?)",
+                               self.mensagem.id, interaction.user.id):
+            await _sed_aviso(interaction, "você já denunciou esse post.")
+            return
+        e = discord.Embed(title="🚨 Post denunciado", color=COR_ERRO, timestamp=datetime.now(timezone.utc))
+        e.add_field(name="Autor do post", value=f"<@{post['autor_id']}>")
+        e.add_field(name="Denunciado por", value=interaction.user.mention)
+        e.add_field(name="Link", value=f"[abrir post]({self.mensagem.jump_url})", inline=False)
+        if post["descricao"]:
+            e.add_field(name="Descrição", value=post["descricao"][:1024], inline=False)
+        try:
+            await canal.send(embed=e)
+        except discord.HTTPException:
+            self.cog.db.run("DELETE FROM denuncias WHERE msg_id=? AND user_id=?",
+                            self.mensagem.id, interaction.user.id)
+            await _sed_aviso(interaction, "não consegui avisar a staff, tenta de novo.")
+            return
+        await _sed_aviso(interaction, "denúncia enviada pra staff ✅")
+
+
+# ── Cog ───────────────────────────────────────────
+
+class SedutoresCog(commands.Cog, name="SedutoresByShin"):
+    def __init__(self, bot: commands.Bot):
+        self.bot = bot
+        self.db = SedutoresDB(SED_DB_FILE)
+        self._sincronizado = False
+
+    async def cog_load(self):
+        self.bot.add_view(SedPostView(self))   # botões continuam funcionando após reiniciar
+        self.relogio.start()
+
+    async def cog_unload(self):
+        self.relogio.cancel()
+        self.db.con.close()
+
+    # ───────────── embeds ─────────────
+
+    def embed_card(self, post) -> discord.Embed:
+        e = discord.Embed(
+            title="📸 Seu post está quase pronto!",
+            description=(
+                f"**Descrição:** {post['descricao'] or '*nenhuma*'}\n"
+                f"**Instagram:** {('@' + _sed_limpo(post['instagram'])) if post['instagram'] else '*nenhum*'}\n\n"
+                f"expira <t:{int(post['criado']) + SED_CARD_EXPIRA_SEG}:R>"
+            ),
+            color=SED_COR,
+        )
+        e.set_author(name=post["autor_nome"], icon_url=post["avatar_url"])
+        e.set_image(url=f"attachment://{post['arquivo']}")
+        return e
+
+    def embed_post(self, post) -> discord.Embed:
+        msg_id = post["msg_id"]
+        total = self.db.curtidas(msg_id)
+        partes = [f"{self.db.emoji('curtir')} **{total}** curtida{'' if total == 1 else 's'}"]
+        if post["descricao"]:
+            partes.append(f"**{_sed_limpo(post['autor_nome'])}** {post['descricao']}")
+        ultimos = self.db.todos(
+            "SELECT user_id, texto FROM comentarios WHERE msg_id=? ORDER BY id DESC LIMIT 3", msg_id)
+        if ultimos:
+            partes.append("\n".join(f"<@{c['user_id']}> {_sed_limpo(c['texto'])}" for c in reversed(ultimos)))
+        e = discord.Embed(description="\n\n".join(partes)[:4096], color=SED_COR)
+        e.set_author(name=post["autor_nome"], icon_url=post["avatar_url"])
+        e.set_image(url=f"attachment://{post['arquivo']}")
+        return e
+
+    async def atualizar_post(self, msg_id: int) -> None:
+        post = self.db.post(msg_id)
+        canal = self.bot.get_channel(CANAL_ID)
+        if not post or post["status"] != "post" or canal is None:
+            return
+        try:
+            await canal.get_partial_message(msg_id).edit(
+                embed=self.embed_post(post), view=SedPostView(self, post))
+        except discord.NotFound:
+            self.db.apagar_post(msg_id)
+        except discord.HTTPException as ex:
+            print(f"⚠️ Sedutores: não consegui atualizar o post {msg_id}: {ex}")
+
+    # ───────────── canal de fotos ─────────────
+
+    async def _apagar(self, message) -> None:
+        try:
+            await message.delete()
+        except discord.HTTPException:
+            pass
+
+    async def _recado(self, canal, texto: str) -> None:
+        # sempre em embed: texto solto do próprio bot é apagado pelo listener abaixo
+        try:
+            await canal.send(embed=discord.Embed(description=texto, color=SED_COR), delete_after=8)
+        except discord.HTTPException:
+            pass
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        if not CANAL_ID or message.channel.id != CANAL_ID:
+            return
+        if message.author.id == self.bot.user.id:
+            # cards, posts e anúncios têm embed; respostas soltas de outros módulos saem
+            if not message.embeds:
+                await self._apagar(message)
+            return
+
+        foto = next((a for a in message.attachments if a.filename.lower().endswith(SED_EXTENSOES)), None)
+        if message.author.bot or message.webhook_id or foto is None:
+            await self._apagar(message)
+            return
+        if _sed_pausado(_sed_agora()):
+            await self._apagar(message)
+            await self._recado(message.channel,
+                               f"{message.author.mention}, as postagens voltam **segunda às 10h** ⏸️")
+            return
+        if foto.size > message.guild.filesize_limit:
+            await self._apagar(message)
+            await self._recado(message.channel, f"{message.author.mention}, essa foto é grande demais!!")
+            return
+
+        nome = "foto" + os.path.splitext(foto.filename)[1].lower()
+        try:
+            dados = await foto.read()      # baixa ANTES de apagar a mensagem original
+        except discord.HTTPException:
+            await self._apagar(message)
+            await self._recado(message.channel, f"{message.author.mention}, não consegui baixar a foto.")
+            return
+        post = {
+            "autor_nome": message.author.display_name,
+            "avatar_url": message.author.display_avatar.url,
+            "arquivo": nome, "descricao": "", "instagram": "", "criado": time.time(),
+        }
+        try:
+            card = await message.channel.send(
+                embed=self.embed_card(post), file=discord.File(io.BytesIO(dados), filename=nome),
+                view=SedCardView(self, message.author.id))
+        except discord.HTTPException as ex:
+            print(f"⚠️ Sedutores: não consegui criar o card: {ex}")
+            return
+        self.db.run(
+            "INSERT INTO posts (msg_id, autor_id, autor_nome, avatar_url, arquivo, status, criado) "
+            "VALUES (?, ?, ?, ?, ?, 'card', ?)",
+            card.id, message.author.id, post["autor_nome"], post["avatar_url"], nome, post["criado"])
+        await self._apagar(message)
+
+    @commands.Cog.listener()
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
+        if payload.channel_id == CANAL_ID:
+            self.db.apagar_post(payload.message_id)
+
+    # ───────────── ciclo semanal ─────────────
+
+    @tasks.loop(seconds=30)
+    async def relogio(self):
+        try:
+            await self._tique(_sed_agora())
+        except Exception as ex:
+            print(f"⚠️ Sedutores: erro no relógio: {ex!r}")
+
+    @relogio.before_loop
+    async def _antes_do_relogio(self):
+        await self.bot.wait_until_ready()
+
+    async def _tique(self, agora: datetime) -> None:
+        canal = self.bot.get_channel(CANAL_ID)
+        if canal is None:
+            return
+
+        # cards vencidos (inclusive os que sobraram de antes de um restart)
+        for card in self.db.todos("SELECT msg_id FROM posts WHERE status='card' AND criado<=?",
+                                  time.time() - SED_CARD_EXPIRA_SEG):
+            await self._remover(canal, card["msg_id"])
+
+        for post in self.db.todos("SELECT msg_id FROM posts WHERE status='post' AND arquivo=''"):
+            await self._converter_antigo(canal, post["msg_id"])
+
+        corte = _sed_ultimo_fechamento(agora)
+        semana = corte.date().isoformat()
+        if self.db.estado("fechamento") is None:
+            # primeira vez que o módulo roda: não fecha semana retroativa
+            self.db.set_estado("fechamento", semana)
+            self.db.set_estado("liberado", "" if _sed_pausado(agora) else semana)
+
+        if self.db.estado("fechamento") < semana:
+            await self._premiar(canal, corte.timestamp())
+            self.db.set_estado("fechamento", semana)
+
+        # apaga tudo da semana encerrada (se algo falhar, tenta de novo no próximo tique)
+        fechado = datetime.fromisoformat(self.db.estado("fechamento")).replace(hour=18, tzinfo=FUSO_BR)
+        for post in self.db.todos("SELECT msg_id FROM posts WHERE criado<?", fechado.timestamp()):
+            await self._remover(canal, post["msg_id"])
+
+        if not _sed_pausado(agora) and self.db.estado("liberado") != semana:
+            await canal.send(embed=discord.Embed(
+                title="📸 Postagens liberadas!",
+                description="manda sua foto aqui no canal e boa sorte essa semana!! 🔥",
+                color=SED_COR))
+            self.db.set_estado("liberado", semana)
+
+    async def _converter_antigo(self, canal, msg_id: int) -> None:
+        try:
+            msg = await canal.fetch_message(msg_id)
+            embed = msg.embeds[0]
+            if msg.attachments:
+                arquivo = msg.attachments[0].filename
+            else:   # anexo usado no embed não aparece em attachments
+                arquivo = embed.image.url.split("?")[0].rsplit("/", 1)[-1]
+            self.db.run("UPDATE posts SET autor_nome=?, avatar_url=?, arquivo=?, descricao=? WHERE msg_id=?",
+                        embed.author.name or "membro", embed.author.icon_url or canal.guild.me.display_avatar.url,
+                        arquivo, embed.description or "", msg_id)
+        except (discord.NotFound, IndexError, AttributeError):
+            self.db.apagar_post(msg_id)
+            return
+        except discord.HTTPException as ex:
+            print(f"⚠️ Sedutores: não consegui converter o post {msg_id}: {ex}")
+            return
+        await self.atualizar_post(msg_id)
+
+    async def _remover(self, canal, msg_id: int) -> None:
+        # posts da versão anterior tinham tópico de comentários
+        try:
+            topico = await canal.guild.fetch_channel(msg_id)
+            if isinstance(topico, discord.Thread):
+                await topico.delete()
+        except discord.HTTPException:
+            pass
+        try:
+            await canal.get_partial_message(msg_id).delete()
+        except discord.NotFound:
+            pass
+        except discord.HTTPException as ex:
+            print(f"⚠️ Sedutores: não consegui apagar {msg_id}: {ex}")
+            return
+        self.db.apagar_post(msg_id)
+
+    async def _premiar(self, canal, corte: float) -> None:
+        guild = canal.guild
+        cargo = guild.get_role(CARGO_VENCEDOR_ID)
+
+        anterior = self.db.estado("vencedor")
+        if cargo and anterior:
+            membro = await self._membro(guild, int(anterior))
+            if membro:
+                try:
+                    await membro.remove_roles(cargo, reason="Sedutores: nova semana")
+                except discord.HTTPException as ex:
+                    print(f"⚠️ Sedutores: não consegui tirar o cargo: {ex}")
+
+        # mais curtido (mínimo 1 curtida); empate → quem postou primeiro
+        ranking = self.db.todos(
+            "SELECT p.msg_id, COUNT(c.user_id) AS total FROM posts p "
+            "JOIN curtidas c ON c.msg_id = p.msg_id "
+            "WHERE p.status='post' AND p.criado<? "
+            "GROUP BY p.msg_id ORDER BY total DESC, p.criado ASC", corte)
+        if not ranking:
+            await canal.send(embed=discord.Embed(
+                title="🏆 Fim da semana",
+                description="ninguém recebeu curtidas essa semana 🥲\npostagens voltam **segunda às 10h**.",
+                color=COR_DOURADO))
+            self.db.set_estado("vencedor", "")
+            return
+
+        post = self.db.post(ranking[0]["msg_id"])
+        total = ranking[0]["total"]
+        membro = await self._membro(guild, post["autor_id"])
+        ganhou_cargo = False
+        if membro and cargo:
+            try:
+                await membro.add_roles(cargo, reason="Sedutores: post mais curtido da semana")
+                ganhou_cargo = True
+            except discord.HTTPException as ex:
+                print(f"⚠️ Sedutores: não consegui dar o cargo: {ex}")
+
+        texto = f"<@{post['autor_id']}> teve o post mais curtido, com **{total}** curtida(s)!! 🎉"
+        if ganhou_cargo:
+            texto += f"\nganhou o cargo {cargo.mention}"
+        if post["descricao"]:
+            texto += f"\n\n*{_sed_limpo(post['descricao'])}*"
+        texto += "\n\npostagens voltam **segunda às 10h**."
+        e = discord.Embed(title="🏆 Vencedor(a) da semana!", description=texto[:4096], color=COR_DOURADO)
+
+        # reanexa a foto, porque o post original vai ser apagado
+        extra = {}
+        try:
+            original = await canal.fetch_message(post["msg_id"])
+            if original.attachments:
+                dados = await original.attachments[0].read()
+            else:   # anexo usado no embed: baixa pela URL da imagem
+                async with aiohttp.ClientSession() as sessao:
+                    async with sessao.get(original.embeds[0].image.url) as resposta:
+                        resposta.raise_for_status()
+                        dados = await resposta.read()
+            extra["file"] = discord.File(io.BytesIO(dados), filename=post["arquivo"])
+            e.set_image(url=f"attachment://{post['arquivo']}")
+        except (discord.HTTPException, aiohttp.ClientError, IndexError):
+            pass
+
+        await canal.send(content=f"<@{post['autor_id']}>", embed=e, **extra,
+                         allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
+        self.db.set_estado("vencedor", post["autor_id"])
+
+    @staticmethod
+    async def _membro(guild: discord.Guild, user_id: int):
+        membro = guild.get_member(user_id)
+        if membro:
+            return membro
+        try:
+            return await guild.fetch_member(user_id)
+        except discord.HTTPException:
+            return None
+
+    # ───────────── /addemoji ─────────────
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        if self._sincronizado:
+            return
+        try:
+            await self.bot.tree.sync()
+            self._sincronizado = True
+        except discord.HTTPException as ex:
+            print(f"⚠️ Sedutores: não consegui sincronizar o /addemoji: {ex}")
+
+    @app_commands.command(name="addemoji", description="Troca o emoji de um botão do Sedutores")
+    @app_commands.describe(emoji="Emoji personalizado", tipo="Qual botão recebe o emoji")
+    @app_commands.choices(tipo=[
+        app_commands.Choice(name="Curtir", value="curtir"),
+        app_commands.Choice(name="Comentar", value="comentar"),
+        app_commands.Choice(name="Compartilhar", value="compartilhar"),
+        app_commands.Choice(name="Opções", value="opcoes"),
+        app_commands.Choice(name="Instagram", value="instagram"),
+    ])
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    async def addemoji(self, interaction: discord.Interaction, emoji: str, tipo: app_commands.Choice[str]):
+        if not interaction.user.guild_permissions.administrator:
+            await _sed_aviso(interaction, "só administradores podem usar esse comando.")
+            return
+        m = re.fullmatch(r"<(a?):(\w{2,32}):(\d{15,25})>", emoji.strip())
+        if not m:
+            await _sed_aviso(interaction, "manda um emoji **personalizado** (de servidor).")
+            return
+        await interaction.response.defer(ephemeral=True)
+        url = f"https://cdn.discordapp.com/emojis/{m.group(3)}.{'gif' if m.group(1) else 'png'}"
+        try:
+            async with aiohttp.ClientSession() as sessao:
+                async with sessao.get(url) as resposta:
+                    resposta.raise_for_status()
+                    imagem = await resposta.read()
+            novo = await self.bot.create_application_emoji(
+                name=f"sed_{tipo.value}_{int(time.time())}", image=imagem)
+        except (aiohttp.ClientError, discord.HTTPException, ValueError) as ex:
+            await _sed_aviso(interaction, f"não consegui copiar o emoji: {ex}"[:1900])
+            return
+
+        antigo = discord.PartialEmoji.from_str(self.db.emoji(tipo.value))
+        self.db.run("INSERT OR REPLACE INTO emojis VALUES (?, ?)", tipo.value, str(novo))
+        for post in self.db.todos("SELECT msg_id FROM posts WHERE status='post'"):
+            await self.atualizar_post(post["msg_id"])
+        if antigo.id:     # remove a cópia anterior, já sem uso
+            try:
+                await (await self.bot.fetch_application_emoji(antigo.id)).delete()
+            except discord.HTTPException:
+                pass
+        await _sed_aviso(interaction, f"emoji de **{tipo.name}** atualizado: {novo}")
+
+
+# ══════════════════════════════════════════════════════════════════
 #  🚀  INICIALIZAÇÃO
 # ══════════════════════════════════════════════════════════════════
 
@@ -5013,6 +5805,7 @@ async def _main():
         await bot.add_cog(ModeracaoCog(bot))
         await bot.add_cog(ArmadilhaCog(bot))
         await bot.add_cog(AnaliseCog(bot))
+        await bot.add_cog(SedutoresCog(bot))
 
         # Registra as views persistentes (sobrevivem a restarts)
         bot.add_view(VMPainelView(bot.cogs["MonstraoVoiceMaster"]))
