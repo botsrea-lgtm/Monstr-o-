@@ -5006,7 +5006,9 @@ class AnaliseCog(commands.Cog, name="MonstraoAnalise"):
 # ══════════════════════════════════════════════════════════════════
 #  📸  SEDUTORES - by Shin — fotos estilo Instagram + vencedor da semana
 # ══════════════════════════════════════════════════════════════════
-#  • Foto no CANAL_ID vira um card (Descrição / Instagram / Enviar / Cancelar).
+#  • Foto no CANAL_ID é guardada e apagada; no canal fica só "Continuar postagem".
+#    Só o autor usa: a prévia e a edição (Descrição / Instagram / Enviar /
+#    Cancelar) acontecem numa mensagem que só ele vê.
 #  • Post com Curtir, Comentar, Compartilhar, Opções e link do Instagram.
 #  • Domingo 18h (Brasília): premia o mais curtido e apaga os posts.
 #    O canal fica pausado até segunda 10h.
@@ -5020,6 +5022,7 @@ SED_DB_FILE = os.path.join(DATA_DIR, "sedutores.db")
 SED_CARD_EXPIRA_SEG = 600          # 10 minutos
 SED_EXTENSOES = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 SED_COR = 0xE1306C                 # rosa Instagram
+SED_ID_CONTINUAR = "sedutores:continuar"
 SED_EMOJIS_PADRAO = {
     "curtir": "❤️",
     "comentar": "💬",
@@ -5068,6 +5071,7 @@ class SedutoresDB:
                 user_id INTEGER NOT NULL,
                 PRIMARY KEY (msg_id, user_id)
             );
+            CREATE TABLE IF NOT EXISTS pendentes (msg_id INTEGER PRIMARY KEY, foto BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS emojis (tipo TEXT PRIMARY KEY, valor TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS estado (chave TEXT PRIMARY KEY, valor TEXT NOT NULL);
         """)
@@ -5110,7 +5114,7 @@ class SedutoresDB:
         return self.um("SELECT * FROM posts WHERE msg_id=?", msg_id)
 
     def apagar_post(self, msg_id: int) -> None:
-        for tabela in ("posts", "curtidas", "comentarios", "denuncias"):
+        for tabela in ("posts", "pendentes", "curtidas", "comentarios", "denuncias"):
             self.run(f"DELETE FROM {tabela} WHERE msg_id=?", msg_id)
 
     def curtidas(self, msg_id: int) -> int:
@@ -5192,34 +5196,56 @@ class SedCampoModal(discord.ui.Modal):
         await self.ao_enviar(interaction, self.campo.value.strip())
 
 
-# ── Card (antes de publicar) ──────────────────────
+# ── Botão no canal (a foto não aparece) ───────────
+
+def _sed_card_valido(post) -> bool:
+    return bool(post) and post["status"] == "card" and time.time() - post["criado"] < SED_CARD_EXPIRA_SEG
+
+
+class SedContinuarView(discord.ui.View):
+    """Persistente: continua funcionando se o bot reiniciar dentro dos 10 minutos."""
+
+    def __init__(self, cog):
+        super().__init__(timeout=None)
+        self.cog = cog
+
+    @discord.ui.button(label="Continuar postagem", style=discord.ButtonStyle.primary,
+                       custom_id=SED_ID_CONTINUAR)
+    async def continuar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        post = self.cog.db.post(interaction.message.id)
+        if not _sed_card_valido(post):
+            await _sed_aviso(interaction, "essa postagem expirou!! manda a foto de novo 📸")
+            return
+        if interaction.user.id != post["autor_id"]:
+            await _sed_aviso(interaction, "só quem enviou a foto pode usar esse botão!! manda a sua no canal 📸")
+            return
+        await self.cog.abrir_previa(interaction, post)
+
+
+# ── Prévia e edição (só o autor vê) ───────────────
 
 class SedCardView(discord.ui.View):
-    def __init__(self, cog, autor_id: int):
-        super().__init__(timeout=None)   # a expiração de 10 min é controlada pelo loop do cog
+    def __init__(self, cog, card_id: int):
+        super().__init__(timeout=SED_CARD_EXPIRA_SEG)
         self.cog = cog
-        self.autor_id = autor_id
+        self.card_id = card_id     # ID da mensagem com o botão "Continuar postagem"
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.autor_id:
-            await _sed_aviso(interaction, "esse card não é seu!! manda a sua foto no canal 📸")
-            return False
-        post = self.cog.db.post(interaction.message.id)
-        if not post or post["status"] != "card" or time.time() - post["criado"] >= SED_CARD_EXPIRA_SEG:
-            await _sed_aviso(interaction, "esse card expirou!! manda a foto de novo 📸")
+        if not _sed_card_valido(self.cog.db.post(self.card_id)):
+            await _sed_aviso(interaction, "essa postagem expirou!! manda a foto de novo 📸")
             return False
         return True
 
     async def _atualizar(self, interaction: discord.Interaction, coluna: str, valor: str):
-        msg_id = interaction.message.id
-        if not self.cog.db.run(f"UPDATE posts SET {coluna}=? WHERE msg_id=? AND status='card'", valor, msg_id):
-            await _sed_aviso(interaction, "esse card expirou!! manda a foto de novo 📸")
+        if not self.cog.db.run(f"UPDATE posts SET {coluna}=? WHERE msg_id=? AND status='card'",
+                               valor, self.card_id):
+            await _sed_aviso(interaction, "essa postagem expirou!! manda a foto de novo 📸")
             return
-        await interaction.response.edit_message(embed=self.cog.embed_card(self.cog.db.post(msg_id)))
+        await interaction.response.edit_message(embed=self.cog.embed_card(self.cog.db.post(self.card_id)))
 
     @discord.ui.button(label="Descrição", emoji="📝", style=discord.ButtonStyle.secondary)
     async def descricao(self, interaction: discord.Interaction, button: discord.ui.Button):
-        post = self.cog.db.post(interaction.message.id)
+        post = self.cog.db.post(self.card_id)
 
         async def salvar(i, valor):
             await self._atualizar(i, "descricao", valor)
@@ -5228,9 +5254,9 @@ class SedCardView(discord.ui.View):
             "Descrição", "Descrição (opcional)", salvar,
             atual=post["descricao"], limite=1000, paragrafo=True))
 
-    @discord.ui.button(label="Instagram", emoji="📸", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="@ do Instagram", emoji="📸", style=discord.ButtonStyle.secondary)
     async def instagram(self, interaction: discord.Interaction, button: discord.ui.Button):
-        post = self.cog.db.post(interaction.message.id)
+        post = self.cog.db.post(self.card_id)
 
         async def salvar(i, valor):
             usuario = _sed_instagram(valor)
@@ -5248,22 +5274,18 @@ class SedCardView(discord.ui.View):
         if _sed_pausado(_sed_agora()):
             await _sed_aviso(interaction, "as postagens estão pausadas até segunda às 10h ⏸️")
             return
-        msg_id = interaction.message.id
-        if not self.cog.db.run("UPDATE posts SET status='post', criado=? WHERE msg_id=? AND status='card'",
-                               time.time(), msg_id):
-            await _sed_aviso(interaction, "esse card não está mais disponível.")
+        # 'enviando' trava o card: clique duplo não publica duas vezes
+        if not self.cog.db.run("UPDATE posts SET status='enviando' WHERE msg_id=? AND status='card'",
+                               self.card_id):
+            await _sed_aviso(interaction, "essa postagem não está mais disponível.")
             return
-        post = self.cog.db.post(msg_id)
-        self.stop()
-        await interaction.response.edit_message(
-            content=None, embed=self.cog.embed_post(post), view=SedPostView(self.cog, post))
+        await interaction.response.defer()
+        await self.cog.publicar(interaction, self.card_id)
 
     @discord.ui.button(label="Cancelar", emoji="✖️", style=discord.ButtonStyle.danger)
     async def cancelar(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.cog.db.apagar_post(interaction.message.id)
-        self.stop()
         await interaction.response.defer()
-        await interaction.message.delete()
+        await self.cog.descartar(interaction.channel, self.card_id)
 
 
 # ── Post publicado (persistente) ──────────────────
@@ -5446,9 +5468,13 @@ class SedutoresCog(commands.Cog, name="SedutoresByShin"):
         self.bot = bot
         self.db = SedutoresDB(SED_DB_FILE)
         self._sincronizado = False
+        self._previas = {}   # card_id -> (interaction, view) da prévia aberta
 
     async def cog_load(self):
         self.bot.add_view(SedPostView(self))   # botões continuam funcionando após reiniciar
+        self.bot.add_view(SedContinuarView(self))
+        # envio interrompido por um restart volta a ser um card
+        self.db.run("UPDATE posts SET status='card' WHERE status='enviando'")
         self.relogio.start()
 
     async def cog_unload(self):
@@ -5499,6 +5525,69 @@ class SedutoresCog(commands.Cog, name="SedutoresByShin"):
         except discord.HTTPException as ex:
             print(f"⚠️ Sedutores: não consegui atualizar o post {msg_id}: {ex}")
 
+    # ───────────── prévia e publicação ─────────────
+
+    def _arquivo_pendente(self, card_id: int, nome: str):
+        linha = self.db.um("SELECT foto FROM pendentes WHERE msg_id=?", card_id)
+        return discord.File(io.BytesIO(linha["foto"]), filename=nome) if linha else None
+
+    async def fechar_previa(self, card_id: int) -> None:
+        previa = self._previas.pop(card_id, None)
+        if previa:
+            interaction, view = previa
+            view.stop()
+            try:
+                await interaction.delete_original_response()
+            except discord.HTTPException:
+                pass   # a pessoa já dispensou a mensagem
+
+    async def abrir_previa(self, interaction: discord.Interaction, post) -> None:
+        card_id = post["msg_id"]
+        # o upload da foto pode passar dos 3s que o Discord dá pra responder
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self.fechar_previa(card_id)     # só uma prévia aberta por foto
+        arquivo = self._arquivo_pendente(card_id, post["arquivo"])
+        if arquivo is None:
+            await interaction.edit_original_response(content="essa postagem expirou!! manda a foto de novo 📸")
+            return
+        view = SedCardView(self, card_id)
+        self._previas[card_id] = (interaction, view)
+        try:
+            await interaction.edit_original_response(
+                embed=self.embed_card(post), attachments=[arquivo], view=view)
+        except discord.HTTPException as ex:
+            print(f"⚠️ Sedutores: não consegui abrir a prévia: {ex}")
+            await self.fechar_previa(card_id)
+            await _sed_aviso(interaction, "não consegui abrir a prévia, clica no botão de novo.")
+            return
+        if not self.db.post(card_id):     # expirou enquanto a foto subia
+            await self.fechar_previa(card_id)
+
+    async def descartar(self, canal, card_id: int) -> None:
+        """Apaga a foto guardada, o botão do canal e a prévia."""
+        self.db.apagar_post(card_id)
+        await self._apagar(canal.get_partial_message(card_id))
+        await self.fechar_previa(card_id)
+
+    async def publicar(self, interaction: discord.Interaction, card_id: int) -> None:
+        canal = interaction.channel
+        post = dict(self.db.post(card_id))
+        post["criado"] = time.time()
+        try:
+            arquivo = self._arquivo_pendente(card_id, post["arquivo"])
+            mensagem = await canal.send(
+                embed=self.embed_post(post), file=arquivo, view=SedPostView(self, post))
+        except discord.HTTPException as ex:
+            print(f"⚠️ Sedutores: não consegui publicar: {ex}")
+            self.db.run("UPDATE posts SET status='card' WHERE msg_id=? AND status='enviando'", card_id)
+            await _sed_aviso(interaction, "não consegui publicar, tenta clicar em Enviar de novo.")
+            return
+        # o post passa a ser identificado pelo ID da mensagem publicada
+        if not self.db.run("UPDATE posts SET msg_id=?, status='post', criado=? "
+                           "WHERE msg_id=? AND status='enviando'", mensagem.id, post["criado"], card_id):
+            await self._apagar(mensagem)   # o card foi apagado durante o envio
+        await self.descartar(canal, card_id)
+
     # ───────────── canal de fotos ─────────────
 
     async def _apagar(self, message) -> None:
@@ -5519,8 +5608,10 @@ class SedutoresCog(commands.Cog, name="SedutoresByShin"):
         if not CANAL_ID or message.channel.id != CANAL_ID:
             return
         if message.author.id == self.bot.user.id:
-            # cards, posts e anúncios têm embed; respostas soltas de outros módulos saem
-            if not message.embeds:
+            # posts e anúncios têm embed, o card é só o botão; respostas soltas de outros módulos saem
+            botao = any(getattr(item, "custom_id", None) == SED_ID_CONTINUAR
+                        for linha in message.components for item in getattr(linha, "children", []))
+            if not message.embeds and not botao:
                 await self._apagar(message)
             return
 
@@ -5545,28 +5636,25 @@ class SedutoresCog(commands.Cog, name="SedutoresByShin"):
             await self._apagar(message)
             await self._recado(message.channel, f"{message.author.mention}, não consegui baixar a foto.")
             return
-        post = {
-            "autor_nome": message.author.display_name,
-            "avatar_url": message.author.display_avatar.url,
-            "arquivo": nome, "descricao": "", "instagram": "", "criado": time.time(),
-        }
+        await self._apagar(message)        # a foto sai do canal assim que é guardada
         try:
-            card = await message.channel.send(
-                embed=self.embed_card(post), file=discord.File(io.BytesIO(dados), filename=nome),
-                view=SedCardView(self, message.author.id))
+            card = await message.channel.send(view=SedContinuarView(self))
         except discord.HTTPException as ex:
             print(f"⚠️ Sedutores: não consegui criar o card: {ex}")
+            await self._recado(message.channel, f"{message.author.mention}, deu erro, manda a foto de novo.")
             return
+        self.db.run("INSERT INTO pendentes VALUES (?, ?)", card.id, dados)
         self.db.run(
             "INSERT INTO posts (msg_id, autor_id, autor_nome, avatar_url, arquivo, status, criado) "
             "VALUES (?, ?, ?, ?, ?, 'card', ?)",
-            card.id, message.author.id, post["autor_nome"], post["avatar_url"], nome, post["criado"])
-        await self._apagar(message)
+            card.id, message.author.id, message.author.display_name,
+            message.author.display_avatar.url, nome, time.time())
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
         if payload.channel_id == CANAL_ID:
             self.db.apagar_post(payload.message_id)
+            await self.fechar_previa(payload.message_id)
 
     # ───────────── ciclo semanal ─────────────
 
@@ -5637,6 +5725,7 @@ class SedutoresCog(commands.Cog, name="SedutoresByShin"):
         await self.atualizar_post(msg_id)
 
     async def _remover(self, canal, msg_id: int) -> None:
+        await self.fechar_previa(msg_id)
         # posts da versão anterior tinham tópico de comentários
         try:
             topico = await canal.guild.fetch_channel(msg_id)
