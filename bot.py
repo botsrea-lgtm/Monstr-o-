@@ -5013,6 +5013,8 @@ class AnaliseCog(commands.Cog, name="MonstraoAnalise"):
 #  • Domingo 18h (Brasília): premia o mais curtido e apaga os posts.
 #    O canal fica pausado até segunda 10h.
 #  • /addemoji (só administradores) troca os emojis dos botões.
+#  • /debug (só administradores) anula o resultado de um teste e reabre o canal
+#    até o próximo domingo às 18h.
 #
 #  Permissões do bot: Ver Canal, Enviar Mensagens, Inserir Links, Anexar Arquivos,
 #  Ler Histórico, Gerenciar Mensagens e Gerenciar Cargos (o cargo do bot precisa
@@ -5271,7 +5273,7 @@ class SedCardView(discord.ui.View):
 
     @discord.ui.button(label="Enviar", emoji="✅", style=discord.ButtonStyle.success)
     async def enviar(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if _sed_pausado(_sed_agora()):
+        if self.cog.pausado(_sed_agora()):
             await _sed_aviso(interaction, "as postagens estão pausadas até segunda às 10h ⏸️")
             return
         # 'enviando' trava o card: clique duplo não publica duas vezes
@@ -5461,6 +5463,30 @@ class SedOpcoesView(discord.ui.View):
         await _sed_aviso(interaction, "denúncia enviada pra staff ✅")
 
 
+# ── Confirmação do /debug (só o admin vê) ─────────
+
+class SedDebugView(discord.ui.View):
+    def __init__(self, cog):
+        super().__init__(timeout=60)
+        self.cog = cog
+
+    @discord.ui.button(label="Confirmar anulação", emoji="⚠️", style=discord.ButtonStyle.danger)
+    async def confirmar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.user.guild_permissions.administrator:
+            await _sed_aviso(interaction, "só administradores podem usar esse comando.")
+            return
+        if self.is_finished():      # clique duplo
+            return
+        self.stop()
+        await interaction.response.edit_message(content="⏳ anulando o teste...", view=None)
+        try:
+            resumo = await self.cog.anular_teste()
+        except Exception as ex:
+            print(f"⚠️ Sedutores: erro no /debug: {ex!r}")
+            resumo = "❌ deu erro no meio da anulação. Olha o log do bot e roda /debug de novo."
+        await interaction.edit_original_response(content=resumo)
+
+
 # ── Cog ───────────────────────────────────────────
 
 class SedutoresCog(commands.Cog, name="SedutoresByShin"):
@@ -5469,6 +5495,7 @@ class SedutoresCog(commands.Cog, name="SedutoresByShin"):
         self.db = SedutoresDB(SED_DB_FILE)
         self._sincronizado = False
         self._previas = {}   # card_id -> (interaction, view) da prévia aberta
+        self._trava = asyncio.Lock()   # o relógio e o /debug não rodam ao mesmo tempo
 
     async def cog_load(self):
         self.bot.add_view(SedPostView(self))   # botões continuam funcionando após reiniciar
@@ -5619,7 +5646,7 @@ class SedutoresCog(commands.Cog, name="SedutoresByShin"):
         if message.author.bot or message.webhook_id or foto is None:
             await self._apagar(message)
             return
-        if _sed_pausado(_sed_agora()):
+        if self.pausado(_sed_agora()):
             await self._apagar(message)
             await self._recado(message.channel,
                                f"{message.author.mention}, as postagens voltam **segunda às 10h** ⏸️")
@@ -5658,10 +5685,17 @@ class SedutoresCog(commands.Cog, name="SedutoresByShin"):
 
     # ───────────── ciclo semanal ─────────────
 
+    def pausado(self, agora: datetime) -> bool:
+        """Pausa normal, a menos que o /debug tenha reaberto o canal."""
+        if agora.timestamp() < float(self.db.estado("reaberto_ate") or 0):
+            return False
+        return _sed_pausado(agora)
+
     @tasks.loop(seconds=30)
     async def relogio(self):
         try:
-            await self._tique(_sed_agora())
+            async with self._trava:
+                await self._tique(_sed_agora())
         except Exception as ex:
             print(f"⚠️ Sedutores: erro no relógio: {ex!r}")
 
@@ -5687,7 +5721,7 @@ class SedutoresCog(commands.Cog, name="SedutoresByShin"):
         if self.db.estado("fechamento") is None:
             # primeira vez que o módulo roda: não fecha semana retroativa
             self.db.set_estado("fechamento", semana)
-            self.db.set_estado("liberado", "" if _sed_pausado(agora) else semana)
+            self.db.set_estado("liberado", "" if self.pausado(agora) else semana)
 
         if self.db.estado("fechamento") < semana:
             await self._premiar(canal, corte.timestamp())
@@ -5698,7 +5732,7 @@ class SedutoresCog(commands.Cog, name="SedutoresByShin"):
         for post in self.db.todos("SELECT msg_id FROM posts WHERE criado<?", fechado.timestamp()):
             await self._remover(canal, post["msg_id"])
 
-        if not _sed_pausado(agora) and self.db.estado("liberado") != semana:
+        if not self.pausado(agora) and self.db.estado("liberado") != semana:
             await canal.send(embed=discord.Embed(
                 title="📸 Postagens liberadas!",
                 description="manda sua foto aqui no canal e boa sorte essa semana!! 🔥",
@@ -5767,6 +5801,7 @@ class SedutoresCog(commands.Cog, name="SedutoresByShin"):
                 description="ninguém recebeu curtidas essa semana 🥲\npostagens voltam **segunda às 10h**.",
                 color=COR_DOURADO))
             self.db.set_estado("vencedor", "")
+            self.db.set_estado("anuncio", "")
             return
 
         post = self.db.post(ranking[0]["msg_id"])
@@ -5804,9 +5839,11 @@ class SedutoresCog(commands.Cog, name="SedutoresByShin"):
         except (discord.HTTPException, aiohttp.ClientError, IndexError):
             pass
 
-        await canal.send(content=f"<@{post['autor_id']}>", embed=e, **extra,
-                         allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
+        anuncio = await canal.send(
+            content=f"<@{post['autor_id']}>", embed=e, **extra,
+            allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
         self.db.set_estado("vencedor", post["autor_id"])
+        self.db.set_estado("anuncio", anuncio.id)   # usado pelo /debug
 
     @staticmethod
     async def _membro(guild: discord.Guild, user_id: int):
@@ -5817,6 +5854,93 @@ class SedutoresCog(commands.Cog, name="SedutoresByShin"):
             return await guild.fetch_member(user_id)
         except discord.HTTPException:
             return None
+
+    # ───────────── /debug ─────────────
+
+    async def anular_teste(self) -> str:
+        """Desfaz o resultado de um teste. Devolve o resumo para o administrador."""
+        async with self._trava:
+            canal = self.bot.get_channel(CANAL_ID)
+            if canal is None:
+                return "❌ não encontrei o canal do Sedutores."
+            guild = canal.guild
+            linhas, falhou = [], False
+
+            # 1. cargo e registro do vencedor (o registro só sai se o cargo sair)
+            vencedor = self.db.estado("vencedor")
+            if not vencedor:
+                linhas.append("• não havia vencedor registrado")
+            else:
+                try:
+                    cargo = guild.get_role(CARGO_VENCEDOR_ID)
+                    if cargo:
+                        membro = (guild.get_member(int(vencedor))
+                                  or await guild.fetch_member(int(vencedor)))
+                        await membro.remove_roles(cargo, reason="Sedutores: teste anulado (/debug)")
+                    linhas.append(f"• <@{vencedor}>: cargo removido e registro apagado"
+                                  if cargo else "• cargo não encontrado; registro apagado")
+                    self.db.set_estado("vencedor", "")
+                except discord.NotFound:
+                    linhas.append("• o vencedor saiu do servidor; registro apagado")
+                    self.db.set_estado("vencedor", "")
+                except discord.HTTPException as ex:
+                    print(f"⚠️ Sedutores: não consegui tirar o cargo: {ex}")
+                    linhas.append("• ❌ não consegui tirar o cargo (confere as permissões do bot)")
+                    falhou = True
+
+            # 2. anúncio do vencedor (sem ID salvo, ignora)
+            anuncio = self.db.estado("anuncio")
+            if anuncio:
+                try:
+                    await canal.get_partial_message(int(anuncio)).delete()
+                    linhas.append("• anúncio do vencedor apagado")
+                    self.db.set_estado("anuncio", "")
+                except discord.NotFound:
+                    self.db.set_estado("anuncio", "")
+                except discord.HTTPException as ex:
+                    print(f"⚠️ Sedutores: não consegui apagar o anúncio: {ex}")
+                    linhas.append("• ❌ não consegui apagar o anúncio")
+                    falhou = True
+
+            # 3. posts e cards restantes, com curtidas, comentários e denúncias
+            posts = [p["msg_id"] for p in self.db.todos("SELECT msg_id FROM posts")]
+            for msg_id in posts:
+                await self._remover(canal, msg_id)
+            restantes = sum(1 for msg_id in posts if self.db.post(msg_id))
+            linhas.append(f"• {len(posts) - restantes} post(s) de teste apagado(s)")
+            if restantes:
+                linhas.append(f"• ❌ {restantes} post(s) não puderam ser apagados")
+                falhou = True
+
+            # 4. reabre até o próximo domingo 18h; a semana atual conta como encerrada
+            ultimo = _sed_ultimo_fechamento(_sed_agora())
+            proximo = ultimo + timedelta(days=7)
+            self.db.set_estado("fechamento", ultimo.date().isoformat())
+            self.db.set_estado("reaberto_ate", proximo.timestamp())
+            linhas.append(f"• canal aberto; próximo sorteio <t:{int(proximo.timestamp())}:F>")
+
+            titulo = "⚠️ teste anulado com pendências, roda /debug de novo:" if falhou else "✅ teste anulado:"
+            return "\n".join([titulo] + linhas)
+
+    @app_commands.command(name="debug", description="Anula o resultado de um teste do Sedutores")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    async def debug(self, interaction: discord.Interaction):
+        canal = self.bot.get_channel(CANAL_ID)
+        # o comando é global: só vale para admin do servidor onde fica o canal
+        if (canal is None or interaction.guild_id != canal.guild.id
+                or not interaction.user.guild_permissions.administrator):
+            await _sed_aviso(interaction, "só administradores podem usar esse comando.")
+            return
+        total = self.db.um("SELECT COUNT(*) FROM posts")[0]
+        await _sed_aviso(
+            interaction,
+            "⚠️ **Anular o teste?** Isso não tem volta:\n"
+            "• tira o cargo do vencedor atual e apaga o registro dele\n"
+            "• apaga o anúncio do vencedor\n"
+            f"• apaga **todos** os posts que estão no canal ({total} agora), com curtidas e comentários\n"
+            "• reabre o canal até o próximo domingo às 18h",
+            view=SedDebugView(self))
 
     # ───────────── /addemoji ─────────────
 
