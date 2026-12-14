@@ -5999,6 +5999,136 @@ class SedutoresCog(commands.Cog, name="SedutoresByShin"):
 
 
 # ══════════════════════════════════════════════════════════════════
+#  👁️  VIGIA DE CANAIS — avisa quando alguém com o cargo vigiado acessa canais proibidos
+# ══════════════════════════════════════════════════════════════════
+#
+# O Discord NÃO avisa bots quando alguém só "abre/lê" um canal de texto.
+# Por isso o aviso dispara quando a pessoa com o cargo:
+#   • ENTRA na call (canal de voz)
+#   • MANDA MENSAGEM no canal (canal de texto)
+#   • REAGE a uma mensagem no canal (canal de texto)
+# Comando extra:  m!quemvê  → lista quem tem o cargo E ainda consegue ver os canais.
+
+CARGO_VIGIADO_ID     = 1499002653546385499   # cargo (a "tag") que NÃO devia ver esses canais
+CANAL_AVISO_VIGIA_ID = 1304658654292869206   # canal onde o bot avisa
+CANAIS_VIGIADOS_IDS  = {
+    1571865426009395290,
+    1571865926440067194,
+    1571866498274689174,
+    1578616923275403355,
+}
+VIGIA_COOLDOWN_SEG   = 60   # não avisa a mesma pessoa no mesmo canal mais de 1x por minuto
+
+
+class VigiaCanalCog(commands.Cog, name="MonstraoVigiaCanal"):
+    """👁️ Avisa quando alguém com o cargo vigiado acessa os canais proibidos."""
+
+    def __init__(self, bot: commands.Bot):
+        self.bot = bot
+        self._ultimo_aviso: dict[tuple[int, int], float] = {}   # (user_id, canal_id) -> timestamp
+
+    @staticmethod
+    def _tem_cargo(membro) -> bool:
+        return any(r.id == CARGO_VIGIADO_ID for r in getattr(membro, "roles", []))
+
+    def _em_cooldown(self, user_id: int, canal_id: int) -> bool:
+        agora = time.time()
+        chave = (user_id, canal_id)
+        if agora - self._ultimo_aviso.get(chave, 0) < VIGIA_COOLDOWN_SEG:
+            return True
+        self._ultimo_aviso[chave] = agora
+        return False
+
+    async def _avisar(self, membro: discord.Member, canal_id: int, acao: str):
+        if self._em_cooldown(membro.id, canal_id):
+            return
+        try:
+            canal_aviso = self.bot.get_channel(CANAL_AVISO_VIGIA_ID) or await self.bot.fetch_channel(CANAL_AVISO_VIGIA_ID)
+        except Exception as ex:
+            print(f"[vigia] não consegui acessar o canal de aviso: {ex!r}")
+            return
+
+        e = discord.Embed(
+            title="🚨 Acesso Indevido a Canal",
+            description=(
+                f"{membro.mention} visualizou <#{canal_id}> e **não devia**!! 👹\n\n"
+                f"**O que ele(a) fez:** {acao}"
+            ),
+            color=COR_ERRO, timestamp=datetime.now(timezone.utc),
+        )
+        e.add_field(name="👤 Pessoa", value=f"{membro.mention} (`{membro.id}`)", inline=True)
+        e.add_field(name="🏷️ Cargo", value=f"<@&{CARGO_VIGIADO_ID}>", inline=True)
+        e.add_field(name="📍 Canal", value=f"<#{canal_id}>", inline=True)
+        e.set_thumbnail(url=membro.display_avatar.url)
+        e.set_footer(text="👹 Monstrão • Vigia de Canais")
+        try:
+            await canal_aviso.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
+        except Exception as ex:
+            print(f"[vigia] falha ao enviar aviso: {ex!r}")
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+        if member.bot or not self._tem_cargo(member):
+            return
+        if after.channel and after.channel.id in CANAIS_VIGIADOS_IDS and (not before.channel or before.channel.id != after.channel.id):
+            await self._avisar(member, after.channel.id, "entrou na call")
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        if message.author.bot or not message.guild:
+            return
+        # cobre o canal em si e threads/posts dentro dele
+        canal_id = message.channel.id
+        if canal_id not in CANAIS_VIGIADOS_IDS:
+            pai = getattr(message.channel, "parent_id", None)
+            if pai not in CANAIS_VIGIADOS_IDS:
+                return
+            canal_id = pai
+        if self._tem_cargo(message.author):
+            await self._avisar(message.author, canal_id, "mandou mensagem no canal")
+
+    @commands.Cog.listener()
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
+        if payload.channel_id not in CANAIS_VIGIADOS_IDS or not payload.guild_id:
+            return
+        guild = self.bot.get_guild(payload.guild_id)
+        membro = payload.member or (guild.get_member(payload.user_id) if guild else None)
+        if membro and not membro.bot and self._tem_cargo(membro):
+            await self._avisar(membro, payload.channel_id, "reagiu a uma mensagem no canal")
+
+    @commands.command(name="quemvê", aliases=["quemve", "vigia"])
+    @commands.has_permissions(manage_guild=True)
+    async def quem_ve(self, ctx: commands.Context):
+        cargo = ctx.guild.get_role(CARGO_VIGIADO_ID)
+        if not cargo:
+            await ctx.send(embed=embed_erro("não achei o cargo vigiado nesse servidor!! 😢"))
+            return
+
+        linhas, total = [], 0
+        for cid in CANAIS_VIGIADOS_IDS:
+            canal = ctx.guild.get_channel(cid)
+            if not canal:
+                linhas.append(f"❓ `{cid}` — canal não encontrado")
+                continue
+            com_acesso = [m for m in cargo.members if not m.bot and canal.permissions_for(m).view_channel]
+            total += len(com_acesso)
+            if com_acesso:
+                nomes = ", ".join(m.mention for m in com_acesso[:15])
+                extra = f" … +{len(com_acesso) - 15}" if len(com_acesso) > 15 else ""
+                linhas.append(f"⚠️ {canal.mention} — **{len(com_acesso)}** conseguem ver: {nomes}{extra}")
+            else:
+                linhas.append(f"✅ {canal.mention} — ninguém com o cargo consegue ver")
+
+        e = discord.Embed(
+            title="👁️ Quem Com o Cargo Consegue Ver os Canais",
+            description=f"Cargo: {cargo.mention}\n\n" + "\n".join(linhas),
+            color=COR_LARANJA if total else COR_OK,
+        )
+        e.set_footer(text="👹 Monstrão • Vigia de Canais")
+        await ctx.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
+
+
+# ══════════════════════════════════════════════════════════════════
 #  🚀  INICIALIZAÇÃO
 # ══════════════════════════════════════════════════════════════════
 
@@ -6019,6 +6149,7 @@ async def _main():
         await bot.add_cog(ArmadilhaCog(bot))
         await bot.add_cog(AnaliseCog(bot))
         await bot.add_cog(SedutoresCog(bot))
+        await bot.add_cog(VigiaCanalCog(bot))
 
         # Registra as views persistentes (sobrevivem a restarts)
         bot.add_view(VMPainelView(bot.cogs["MonstraoVoiceMaster"]))
