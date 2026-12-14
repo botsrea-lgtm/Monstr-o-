@@ -6007,6 +6007,9 @@ class SedutoresCog(commands.Cog, name="SedutoresByShin"):
 #   • ENTRA na call (canal de voz)
 #   • MANDA MENSAGEM no canal (canal de texto)
 #   • REAGE a uma mensagem no canal (canal de texto)
+#   • COMEÇA A DIGITAR no canal (canal de texto)
+#
+# Pra IMPEDIR de ver (em vez de só avisar):  m!blindarcanais  (nega "Ver Canal" pro cargo).
 # Comando extra:  m!quemvê  → lista quem tem o cargo E ainda consegue ver os canais.
 
 CARGO_VIGIADO_ID     = 1499002653546385499   # cargo (a "tag") que NÃO devia ver esses canais
@@ -6095,6 +6098,45 @@ class VigiaCanalCog(commands.Cog, name="MonstraoVigiaCanal"):
         membro = payload.member or (guild.get_member(payload.user_id) if guild else None)
         if membro and not membro.bot and self._tem_cargo(membro):
             await self._avisar(membro, payload.channel_id, "reagiu a uma mensagem no canal")
+
+    @commands.Cog.listener()
+    async def on_typing(self, channel, user, when):
+        if getattr(user, "bot", False) or not isinstance(user, discord.Member):
+            return
+        canal_id = channel.id
+        if canal_id not in CANAIS_VIGIADOS_IDS:
+            pai = getattr(channel, "parent_id", None)
+            if pai not in CANAIS_VIGIADOS_IDS:
+                return
+            canal_id = pai
+        if self._tem_cargo(user):
+            await self._avisar(user, canal_id, "começou a digitar no canal")
+
+    @commands.command(name="blindarcanais", aliases=["blindar"])
+    @commands.has_permissions(administrator=True)
+    async def blindar_canais(self, ctx: commands.Context):
+        """Nega 'Ver Canal' pro cargo vigiado em todos os canais vigiados."""
+        cargo = ctx.guild.get_role(CARGO_VIGIADO_ID)
+        if not cargo:
+            await ctx.send(embed=embed_erro("não achei o cargo vigiado nesse servidor!! 😢"))
+            return
+        ok, falhas = [], []
+        for cid in CANAIS_VIGIADOS_IDS:
+            canal = ctx.guild.get_channel(cid)
+            if not canal:
+                falhas.append(f"`{cid}` — não encontrei o canal")
+                continue
+            try:
+                await canal.set_permissions(cargo, view_channel=False,
+                                            reason=f"Blindagem pedida por {ctx.author} ({ctx.author.id})")
+                ok.append(canal.mention)
+            except Exception as ex:
+                falhas.append(f"{canal.mention} — sem permissão ({type(ex).__name__})")
+        desc = f"{cargo.mention} agora **não vê** estes canais:\n" + ("\n".join(f"• {c}" for c in ok) or "—")
+        if falhas:
+            desc += "\n\n⚠️ Falhou em:\n" + "\n".join(f"• {f}" for f in falhas)
+        desc += "\n\n⚠️ Quem tem **Administrador** continua vendo tudo — o Discord não deixa bloquear isso."
+        await ctx.send(embed=embed_ok("🔒 Canais Blindados!!", desc), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="quemvê", aliases=["quemve", "vigia"])
     @commands.has_permissions(manage_guild=True)
