@@ -2665,6 +2665,10 @@ class TicketSelect(discord.ui.Select):
             return
         emoji, label, _desc = central["tipos"][tipo]
 
+        if self.central_key == "arb":
+            await abrir_ticket_arb(interaction, tipo)
+            return
+
         # 💌 Correio Elegante não vira canal: vira TÓPICO privado (ver abrir_correio_elegante)
         if tipo == CORREIO_TIPO:
             await abrir_correio_elegante(interaction, self.central_key, central, emoji, label)
@@ -2851,6 +2855,8 @@ class TicketCog(commands.Cog, name="MonstraoTickets"):
            apaga qualquer OUTRO painel dessa mesma central que tenha sobrado por lá
            (de execuções antigas antes desse fix, ou de qualquer falhazinha) — assim
            só fica UM painel publicado, sempre, mesmo que já tenha duplicado antes."""
+        if central_key == "arb":
+            return await publicar_painel_arb(guild, canal)
         central = get_central(guild.id, central_key)
         if not central:
             return None
@@ -4466,11 +4472,11 @@ def _norm_texto(s: str) -> str:
 
 
 def eh_topico_correio(canal) -> bool:
-    """True se `canal` é um tópico de Correio Elegante controlado pelo Monstrão."""
-    if not isinstance(canal, discord.Thread) or not canal.guild:
+    """True se o canal é privado (Correio ou ARB)."""
+    if not getattr(canal, "guild", None):
         return False
     info = _tickets_dados(canal.guild.id).get(str(canal.id))
-    return bool(info and info.get("tipo") == CORREIO_TIPO)
+    return bool(info and (info.get("tipo") == CORREIO_TIPO or info.get("central") == "arb"))
 
 
 def _tem_cargo_correio(membro) -> bool:
@@ -6171,6 +6177,165 @@ class VigiaCanalCog(commands.Cog, name="MonstraoVigiaCanal"):
 
 
 # ══════════════════════════════════════════════════════════════════
+#  🎫  TICKET DA ARB  (cole ANTES da seção "🚀 INICIALIZAÇÃO")
+# ══════════════════════════════════════════════════════════════════
+
+ARB_CANAL_ID     = 1580529374870904882   # canal do painel
+ARB_CATEGORIA_ID = 1580527640660672663   # categoria onde os tickets nascem
+ARB_DONO_ID      = 769951556388257812    # Reality (confira se é o seu ID)
+ARB_IMAGEM_URL   = "https://cdn.discordapp.com/attachments/926913851172204577/1582933706438479882/file_00000000934c820eb198f0fe2d1f4f46.png?ex=6b248d65&is=6b233be5&hm=653ab02965f32b0aa0c363f2f03f736c4639d203da5d6af2dde2b3909eeed93d&"
+ARB_IMG_FILE     = os.path.join(DATA_DIR, "arb_painel.png")
+
+TICKET_CENTRAIS["arb"] = {
+    "nome_config": "ticket_arb",
+    "titulo": "Ticket da ARB, peça já!",
+    "intro": "escolhe uma opção ali embaixo pra abrir seu ticket!!",
+    "canal_padrao_id": ARB_CANAL_ID,
+    "categoria_padrao_id": ARB_CATEGORIA_ID,
+    "usar_imagens": False,
+    "tipos": {
+        "ugcs": ("🧢", "UGCs", "Pedidos e dúvidas sobre UGCs"),
+        "parcerias": ("🤝", "Parcerias", "Quer fechar uma parceria com a ARB"),
+    },
+}
+
+
+async def publicar_painel_arb(guild: discord.Guild, canal: discord.TextChannel = None):
+    cfg = get_config(guild.id)
+    destino = canal or await _canal_ou_none(guild, cfg.get("ticket_arb_channel_id") or ARB_CANAL_ID)
+    if not destino:
+        return None
+
+    # salva a imagem no /data, porque o link do Discord vence
+    if not os.path.exists(ARB_IMG_FILE):
+        try:
+            async with aiohttp.ClientSession() as sessao:
+                async with sessao.get(ARB_IMAGEM_URL) as resposta:
+                    resposta.raise_for_status()
+                    dados_img = await resposta.read()
+            with open(ARB_IMG_FILE, "wb") as f:
+                f.write(dados_img)
+        except Exception as ex:
+            print(f"[arb] não consegui baixar a imagem: {ex!r}")
+
+    central = TICKET_CENTRAIS["arb"]
+    linhas = "\n".join(f"{e} **{l}** — {d}" for e, l, d in central["tipos"].values())
+    embed = discord.Embed(title=central["titulo"], description=f"{central['intro']}\n\n{linhas}", color=COR_VERDE)
+    tem_img = os.path.exists(ARB_IMG_FILE)
+    embed.set_image(url="attachment://arb.png" if tem_img else ARB_IMAGEM_URL)
+    view = TicketPainelView("arb", central)
+
+    def arquivos():
+        return [discord.File(ARB_IMG_FILE, filename="arb.png")] if tem_img else []
+
+    try:
+        msg_id = cfg.get("ticket_arb_panel_message_id")
+        if msg_id:
+            try:
+                msg = await destino.fetch_message(msg_id)
+                await msg.edit(embed=embed, view=view, attachments=arquivos())
+                set_config_value(guild.id, "ticket_arb_channel_id", destino.id)
+                return msg
+            except discord.NotFound:
+                pass
+        msg = await destino.send(embed=embed, view=view, files=arquivos())
+    except discord.HTTPException as ex:
+        print(f"[arb] não consegui publicar o painel: {ex!r}")
+        return None
+    set_config_value(guild.id, "ticket_arb_channel_id", destino.id)
+    set_config_value(guild.id, "ticket_arb_panel_message_id", msg.id)
+    return msg
+
+
+async def abrir_ticket_arb(interaction: discord.Interaction, tipo: str):
+    guild, member = interaction.guild, interaction.user
+    emoji, label, _desc = TICKET_CENTRAIS["arb"]["tipos"][tipo]
+    await interaction.response.defer(ephemeral=True)
+
+    try:
+        dono = guild.get_member(ARB_DONO_ID) or await guild.fetch_member(ARB_DONO_ID)
+    except discord.HTTPException:
+        dono = None
+    categoria = await _canal_ou_none(guild, ARB_CATEGORIA_ID)
+    if not dono or not isinstance(categoria, discord.CategoryChannel):
+        await interaction.followup.send(embed=embed_erro("não achei o responsável ou a categoria da ARB!!"), ephemeral=True)
+        return
+
+    pode = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
+                                       attach_files=True, embed_links=True)
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        member: pode,
+        dono: pode,
+        guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
+                                              attach_files=True, embed_links=True, manage_channels=True),
+    }
+    try:
+        canal = await guild.create_text_channel(
+            f"arb-{tipo}-{member.name}".lower()[:95], category=categoria,
+            overwrites=overwrites, reason=f"Ticket ARB de {member}")
+    except discord.HTTPException:
+        await interaction.followup.send(embed=embed_erro("não consegui criar o ticket!! confere minhas permissões 😢"), ephemeral=True)
+        return
+
+    dados = _tickets_dados(guild.id)
+    dados[str(canal.id)] = {
+        "owner": member.id, "tipo": tipo, "aberto": True, "central": "arb",
+        "claimed_by": None, "aberto_em": datetime.now(timezone.utc).isoformat(),
+    }
+    _tickets_salvar(guild.id, dados)
+
+    await canal.send(
+        content=f"{member.mention} {dono.mention}",
+        embed=embed_info(f"{emoji} Ticket de {label}",
+                         f"e aí, {member.mention}!! explica aqui o que você precisa que o Reality já te responde!!"),
+        view=ArbFecharView(),
+        allowed_mentions=discord.AllowedMentions(users=True, roles=False),
+    )
+    await interaction.followup.send(embed=embed_ok("🎫 Ticket Criado!!", f"seu ticket foi aberto em {canal.mention}!!"), ephemeral=True)
+
+
+class ArbFecharView(discord.ui.View):
+    """Fecha o ticket da ARB e manda o transcript só na DM do Reality."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Fechar Ticket", emoji="🔒", style=discord.ButtonStyle.red, custom_id="monstrao_arb_fechar")
+    async def fechar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        canal, guild = interaction.channel, interaction.guild
+        info = _tickets_dados(guild.id).get(str(canal.id))
+        if not info or interaction.user.id not in (info["owner"], ARB_DONO_ID):
+            await interaction.response.send_message(embed=embed_erro("só quem abriu ou o Reality pode fechar!!"), ephemeral=True)
+            return
+        if canal.id in _TICKETS_FECHANDO:
+            await interaction.response.send_message(embed=embed_erro("já estou fechando!!"), ephemeral=True)
+            return
+        _TICKETS_FECHANDO.add(canal.id)
+        try:
+            await interaction.response.send_message("🔒 salvando e fechando o ticket...")
+            agora = datetime.now(timezone.utc)
+            try:
+                conteudo, nome, total, _ = await gerar_transcript(
+                    canal, info, TICKET_CENTRAIS["arb"], interaction.user, agora)
+                dono = await interaction.client.fetch_user(ARB_DONO_ID)
+                await dono.send(f"📄 ticket ARB **#{canal.name}** fechado ({total} mensagens)",
+                                file=discord.File(io.BytesIO(conteudo), filename=nome))
+            except Exception as ex:
+                print(f"[arb] falha no transcript: {ex!r}")
+                await canal.send("não consegui mandar o transcript na DM do Reality, então **não apaguei** o canal. "
+                                 "Libera a DM e clica de novo.")
+                return
+            dados = _tickets_dados(guild.id)
+            dados[str(canal.id)].update(aberto=False, fechado_por=interaction.user.id, fechado_em=agora.isoformat())
+            _tickets_salvar(guild.id, dados)
+            await asyncio.sleep(3)
+            await canal.delete(reason=f"Ticket ARB fechado por {interaction.user}")
+        finally:
+            _TICKETS_FECHANDO.discard(canal.id)
+
+
+# ══════════════════════════════════════════════════════════════════
 #  🚀  INICIALIZAÇÃO
 # ══════════════════════════════════════════════════════════════════
 
@@ -6201,6 +6366,7 @@ async def _main():
         bot.add_view(TicketFecharReivindicarView())
         bot.add_view(FichaPreencherView())
         bot.add_view(BauView())
+        bot.add_view(ArbFecharView())
 
         if not TOKEN:
             print("❌ ERRO: token não encontrado! Crie um .env com MONSTRAO_TOKEN=seu_token")
